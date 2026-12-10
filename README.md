@@ -106,7 +106,8 @@ unauthenticated by design.
 | `POST /api/midi` | Note on/off, CC, program, pitch bend, all-notes-off. |
 | `POST /api/upload` | Soundfont upload (raw body + `X-Filename`). |
 | `GET /api/music` | Music library + playback snapshot. |
-| `POST /api/music` | `{"action": "play" \| "start" \| "next" \| "prev" \| "stop" \| "scan"}` |
+| `POST /api/music` | `{"action": "play" \| "start" \| "next" \| "prev" \| "stop" \| "scan"}`, or `{"action": "select" \| "delete", "id": N}` |
+| `GET /api/music/download?id=N` | Download a library track as the original file. |
 | `POST /api/music/upload` | Audio upload (raw body + `X-Filename`, max 200 MB). |
 
 `play` is a toggle: start when stopped, pause when playing, resume when
@@ -127,6 +128,16 @@ Supported extensions: `.mp3 .flac .wav .ogg .oga .opus .m4a .aac .wma`.
 Pause/resume is done with `SIGSTOP`/`SIGCONT` on the `ffplay` process; when a
 track ends naturally the player advances to the next one and keeps going,
 stopping at the end of the list.
+
+Click a track in the panel to expand three actions:
+
+- **Jump to this song** — makes it current and plays it.
+- **Download** — sends the original file with `Content-Disposition: attachment`,
+  including Unicode filenames (RFC 5987). Downloads are looked up by track id,
+  never by path, so only library files can be fetched.
+- **Delete** — asks for confirmation, removes the file and rescans. Deleting
+  the track that is playing stops playback first. Read-only USB media fail
+  with an error and leave the list unchanged.
 
 ## Numpad
 

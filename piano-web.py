@@ -6,12 +6,14 @@ FluidSynth through the regular CLI tools, and edits ~/.config/piano/config.json.
 """
 
 import json
+import mimetypes
 import os
 import re
 import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, quote, urlparse
 
 import mido
 
@@ -341,8 +343,53 @@ def api_music_state():
 
 
 def api_music(body):
-    action = str((body or {}).get("action", ""))
+    body = body or {}
+    action = str(body.get("action", ""))
+    if action in ("select", "delete"):
+        return _player.handle(action, body.get("id"))
     return _player.handle(action)
+
+
+def api_music_download(handler):
+    try:
+        track_id = int(parse_qs(urlparse(handler.path).query).get("id", [""])[0])
+    except ValueError:
+        handler._json({"error": "bad track id"}, 400)
+        return
+    track = _player.track(track_id)
+    if track is None:
+        handler._json({"error": "track not found"}, 404)
+        return
+    path = track["path"]
+    if not os.path.isfile(path):
+        handler._json({"error": "file not found"}, 404)
+        return
+    try:
+        fh = open(path, "rb")
+    except OSError:
+        handler._json({"error": "file not found"}, 404)
+        return
+    name = os.path.basename(path).replace("\r", " ").replace("\n", " ")
+    ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    ascii_name = name.encode("ascii", "replace").decode("ascii").replace('"', "'")
+    handler.send_response(200)
+    handler.send_header("Content-Type", ctype)
+    handler.send_header("Content-Length", str(os.path.getsize(path)))
+    handler.send_header(
+        "Content-Disposition",
+        f'attachment; filename="{ascii_name}"; '
+        f"filename*=UTF-8''{quote(name, safe='')}",
+    )
+    handler.end_headers()
+    try:
+        with fh:
+            while True:
+                chunk = fh.read(256 * 1024)
+                if not chunk:
+                    break
+                handler.wfile.write(chunk)
+    except (BrokenPipeError, ConnectionResetError):
+        pass                        # client cancelled the download
 
 
 def api_music_upload(handler):
@@ -399,6 +446,8 @@ class Handler(BaseHTTPRequestHandler):
             cfg = load_config()
             self._json({"soundfonts": soundfonts(),
                         "current": cfg.get("soundfont")})
+        elif self.path.startswith("/api/music/download"):
+            api_music_download(self)
         elif self.path == "/api/music":
             try:
                 self._json(api_music_state())
@@ -585,7 +634,7 @@ PAGE = r"""<!doctype html>
       <span class="hint" id="music-up" style="margin:0"></span>
     </div>
     <div class="sf" id="music-list" style="max-height:220px"></div>
-    <div class="hint">Plays through the Pi audio output (ffplay) and mixes with the piano. USB media are scanned on Rescan.</div>
+    <div class="hint">Click a track to jump to it, download it or delete it. Playback mixes with the piano; USB media are scanned on Rescan.</div>
   </div>
 
   <div class="card" style="margin-top:16px">
@@ -797,6 +846,7 @@ function panic() {
 
 // ---- music player ----
 let musicState = null;
+let openTrackId = null;
 
 function esc(s) {
   return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -827,11 +877,58 @@ function renderMusic(s) {
   $('music-list').innerHTML = tracks.map((t, i) => {
     const cur = s.current === i;
     const prefix = cur ? (playing ? '&#9654; ' : (paused ? '&#10074;&#10074; ' : '&bull; ')) : '';
-    return `<div class="pill" style="border-radius:10px; justify-content:flex-start; ${cur ? 'border-color:#2c5a48; background:#182b24;' : ''}">
-      <span style="flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${prefix}${esc(t.name)}</span>
-      <small style="color:var(--muted); margin-left:10px">${esc(t.source)}</small>
+    const open = openTrackId === t.id;
+    const style = 'border-radius:10px; justify-content:flex-start; cursor:pointer;'
+      + (cur ? ' border-color:#2c5a48; background:#182b24;' : '');
+    const actions = open ? `<div class="row" style="padding:0 10px 10px 10px; gap:8px">
+        <button class="primary" onclick="event.stopPropagation(); jumpToTrack(${t.id})">Jump to this song</button>
+        <button onclick="event.stopPropagation(); downloadTrack(${t.id})">Download</button>
+        <button class="danger" onclick="event.stopPropagation(); deleteTrack(${t.id})">Delete</button>
+      </div>` : '';
+    return `<div style="margin-bottom:6px">
+      <div class="pill" style="${style}" onclick="toggleTrackActions(${t.id})" title="Click for play / download / delete">
+        <span style="flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${prefix}${esc(t.name)}</span>
+        <small style="color:var(--muted); margin-left:10px">${esc(t.source)}</small>
+      </div>${actions}
     </div>`;
   }).join('');
+}
+
+function trackById(id) {
+  return ((musicState && musicState.tracks) || []).find(t => t.id === id) || null;
+}
+
+function toggleTrackActions(id) {
+  openTrackId = openTrackId === id ? null : id;
+  if (musicState) renderMusic(musicState);
+}
+
+async function jumpToTrack(id) {
+  try {
+    openTrackId = null;
+    renderMusic(await api('/api/music', {action: 'select', id}));
+    toast('Playing ' + (musicState.name || 'track'));
+  } catch (e) { toast(e.message, true); }
+}
+
+function downloadTrack(id) {
+  const a = document.createElement('a');
+  a.href = '/api/music/download?id=' + encodeURIComponent(id);
+  a.download = '';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+async function deleteTrack(id) {
+  const t = trackById(id);
+  if (!t) return;
+  if (!confirm('Delete "' + t.name + '"?')) return;
+  try {
+    openTrackId = null;
+    renderMusic(await api('/api/music', {action: 'delete', id}));
+    toast('Deleted ' + t.name);
+  } catch (e) { toast(e.message, true); }
 }
 
 async function loadMusic() {

@@ -63,7 +63,7 @@ class MusicPlayer:
         with self._lock:
             return self._snapshot_locked()
 
-    def handle(self, action):
+    def handle(self, action, track_id=None):
         with self._lock:
             if action == "play":
                 self._toggle_play_locked()
@@ -77,9 +77,21 @@ class MusicPlayer:
                 self._stop_locked()
             elif action == "scan":
                 self._scan_locked()
+            elif action == "select":
+                self._select_locked(track_id)
+            elif action == "delete":
+                self._delete_locked(track_id)
             else:
                 raise ValueError("unsupported action")
             return self._snapshot_locked()
+
+    def track(self, track_id):
+        """Return a copy of one track (for downloads), or None."""
+        with self._lock:
+            for t in self._tracks:
+                if t["id"] == track_id:
+                    return dict(t)
+            return None
 
     def save_upload(self, filename, data):
         if not isinstance(data, (bytes, bytearray)):
@@ -248,6 +260,35 @@ class MusicPlayer:
                 self._paused = False
                 return
             self._paused = True
+
+    def _find_locked(self, track_id):
+        try:
+            tid = int(track_id)
+        except (TypeError, ValueError):
+            raise ValueError("bad track id") from None
+        for i, t in enumerate(self._tracks):
+            if t["id"] == tid:
+                return i, t
+        raise ValueError("unknown track")
+
+    def _select_locked(self, track_id):
+        i, _ = self._find_locked(track_id)
+        self._index = i
+        self._start_current_locked(restart=True)
+
+    def _delete_locked(self, track_id):
+        _, track = self._find_locked(track_id)
+        was_current = self._current_locked() is track
+        try:
+            os.remove(track["path"])
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise RuntimeError(f"could not delete: {exc}") from exc
+        if was_current:
+            self._stop_locked()
+            self._index = -1
+        self._scan_locked()
 
     def _step_locked(self, delta):
         if not self._tracks:
