@@ -1,0 +1,16 @@
+{
+  "KEY_102ND": "toggle",
+  "KEY_3": "chord",
+  "KEY_4": "panic",
+  "KEY_B": "chime",
+  "KEY_COMMA": "toggle",
+  "KEY_I": "volume_up",
+  "KEY_KPENTER": "restart",
+  "KEY_KPPLUS": "volume_up",
+  "KEY_KPSLASH": "restart",
+  "KEY_NUMLOCK": "mute",
+  "KEY_R": "panic",
+  "KEY_S": "volume_down",
+  "KEY_U": "chord",
+  "KEY_X": "mute"
+}

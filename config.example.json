@@ -1,0 +1,6 @@
+{
+  "chime": true,
+  "gain": 0.7,
+  "sink_volume": 65,
+  "soundfont": "/usr/share/sounds/sf3/MuseScore_General_Full.sf3"
+}

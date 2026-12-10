@@ -1,0 +1,901 @@
+#!/usr/bin/env python3
+"""Web control panel for the headless piano (served at http://piano.local).
+
+Standard library only.  Talks to the piano user service, PipeWire and
+FluidSynth through the regular CLI tools, and edits ~/.config/piano/config.json.
+"""
+
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import mido
+
+from music_player import MAX_UPLOAD as MUSIC_MAX_UPLOAD, MusicPlayer
+
+CONFIG_DIR = os.path.expanduser("~/.config/piano")
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+UPLOAD_DIR = os.path.expanduser("~/.local/share/sounds/sf3")
+SOUNDFONT_DIRS = (
+    "/usr/share/sounds/sf3",
+    "/usr/share/sounds/sf2",
+    "/usr/share/soundfonts",
+    os.path.expanduser("~/.local/share/sounds/sf3"),
+    os.path.expanduser("~/.local/share/sounds/sf2"),
+)
+SERVICE = "piano.service"
+OUTPUT_MATCH = "Piano"
+MAX_UPLOAD = 512 * 1024 * 1024
+DEFAULTS = {
+    "soundfont": "/usr/share/sounds/sf3/MuseScore_General_Full.sf3",
+    "gain": 0.7,
+    "chime": True,
+    "sink_volume": 80,
+}
+
+os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+
+_lock = threading.Lock()
+_midi_out = None
+_midi_name = None
+_player = MusicPlayer()
+
+
+# --------------------------------------------------------------------------- #
+# helpers
+# --------------------------------------------------------------------------- #
+def run(cmd, timeout=10):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, "", str(exc)
+
+
+def userctl(*args, timeout=60):
+    return run(["systemctl", "--user", *args], timeout=timeout)
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            cfg.update({k: v for k, v in data.items() if k in DEFAULTS})
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, CONFIG_PATH)
+
+
+def soundfonts():
+    found, by_real = [], {}
+    for directory in SOUNDFONT_DIRS:
+        try:
+            names = sorted(os.listdir(directory))
+        except OSError:
+            continue
+        for name in names:
+            if not name.lower().endswith((".sf2", ".sf3")):
+                continue
+            path = os.path.join(directory, name)
+            try:
+                real = os.path.realpath(path)
+                size = os.path.getsize(real)
+            except OSError:
+                continue
+            entry = {
+                "name": name,
+                "path": real,
+                "size": size,
+                "dir": directory,
+                "link": os.path.islink(path),
+            }
+            previous = by_real.get(real)
+            # prefer a real file, and the name that matches the real file
+            entry_rank = (entry["link"], os.path.basename(real) != name)
+            if previous is None:
+                by_real[real] = entry
+                found.append(entry)
+            else:
+                prev_rank = (previous["link"],
+                             os.path.basename(real) != previous["name"])
+                if entry_rank < prev_rank:
+                    found.remove(previous)
+                    by_real[real] = entry
+                    found.append(entry)
+    found.sort(key=lambda f: (-f["size"], f["name"].lower()))
+    for entry in found:
+        entry.pop("link", None)
+    return found
+
+
+def safe_soundfont_path(path):
+    real = os.path.realpath(path)
+    if not real.lower().endswith((".sf2", ".sf3")):
+        return None
+    for directory in SOUNDFONT_DIRS:
+        root = os.path.realpath(directory)
+        if real == root or real.startswith(root + os.sep):
+            if os.path.isfile(real):
+                return real
+    return None
+
+
+def alsa_ports():
+    rc, out, _ = run(["aconnect", "-l"])
+    return out if rc == 0 else ""
+
+
+def status():
+    cfg = load_config()
+    rc, out, _ = userctl("is-active", SERVICE)
+    service = out.strip() or "unknown"
+
+    ports = alsa_ports()
+    keyboard = bool(re.search(r"KOMPLETE KONTROL|MIDI 1", ports))
+    synth = "'Piano'" in ports
+
+    volume, mute = None, None
+    rc, out, _ = run(["pactl", "get-sink-volume", "@DEFAULT_SINK@"])
+    if rc == 0:
+        m = re.search(r"(\d+)%", out)
+        if m:
+            volume = int(m.group(1))
+    rc, out, _ = run(["pactl", "get-sink-mute", "@DEFAULT_SINK@"])
+    if rc == 0:
+        mute = "yes" in out.lower()
+
+    rc, out, _ = run(["pactl", "get-default-sink"])
+    sink = out.strip()
+
+    rc, out, _ = run(["journalctl", "--user", "-u", SERVICE, "-n", "30",
+                      "--no-pager", "-o", "short-iso"])
+    log = out.splitlines() if rc == 0 else []
+
+    return {
+        "service": service,
+        "keyboard": keyboard,
+        "synth": synth,
+        "sink": sink,
+        "volume": volume,
+        "mute": mute,
+        "config": cfg,
+        "soundfont_name": os.path.basename(cfg.get("soundfont", "")) or "?",
+        "log": log,
+    }
+
+
+def midi_port():
+    """Output to the FluidSynth ALSA port, reopened if its client changed."""
+    global _midi_out, _midi_name
+    current = next((n for n in mido.get_output_names()
+                    if OUTPUT_MATCH.lower() in n.lower()), None)
+    if current is None:
+        _midi_out = None
+        _midi_name = None
+        return None
+    if _midi_out is not None and current == _midi_name:
+        return _midi_out
+    try:
+        if _midi_out is not None:
+            _midi_out.close()
+    except Exception:
+        pass
+    _midi_out = mido.open_output(current)
+    _midi_name = current
+    return _midi_out
+
+
+def send_midi(msg):
+    global _midi_out
+    with _lock:
+        try:
+            port = midi_port()
+        except Exception:
+            _midi_out = None
+            port = None
+        if port is None:
+            raise RuntimeError("synth port not available")
+        try:
+            port.send(msg)
+        except Exception:
+            _midi_out = None
+            raise
+
+
+# --------------------------------------------------------------------------- #
+# API
+# --------------------------------------------------------------------------- #
+def api_state():
+    return status()
+
+
+def api_service(action):
+    if action not in ("start", "stop", "restart"):
+        raise ValueError("action must be start, stop or restart")
+    rc, out, err = userctl(action, SERVICE, timeout=90)
+    time.sleep(0.5)
+    return {"ok": rc == 0, "message": (out or err).strip() or action}
+
+
+def api_config(body):
+    cfg = load_config()
+    changed = False
+
+    if "gain" in body:
+        gain = float(body["gain"])
+        if not 0.0 <= gain <= 4.0:
+            raise ValueError("gain must be between 0 and 4")
+        cfg["gain"] = round(gain, 2)
+        changed = True
+
+    if "chime" in body:
+        cfg["chime"] = bool(body["chime"])
+        changed = True
+
+    if "sink_volume" in body:
+        vol = int(body["sink_volume"])
+        if not 0 <= vol <= 100:
+            raise ValueError("volume must be 0..100")
+        cfg["sink_volume"] = vol
+        run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{vol}%"])
+        changed = True
+
+    if "soundfont" in body:
+        path = safe_soundfont_path(str(body["soundfont"]))
+        if not path:
+            raise ValueError("soundfont must be an installed .sf2/.sf3 file")
+        cfg["soundfont"] = path
+        changed = True
+
+    if changed:
+        save_config(cfg)
+
+    # a new soundfont or gain needs FluidSynth restarted
+    restart = "soundfont" in body or "gain" in body
+    if restart:
+        userctl("restart", SERVICE, timeout=90)
+
+    return {"ok": True, "config": cfg, "restarted": restart}
+
+
+def api_midi(body):
+    kind = body.get("type", "note_on")
+    note = int(body.get("note", 60))
+    velocity = int(body.get("velocity", 90))
+    channel = int(body.get("channel", 0))
+    if not 0 <= note <= 127 or not 0 <= channel <= 15:
+        raise ValueError("bad note/channel")
+    velocity = max(0, min(127, velocity))
+
+    if kind == "note_on":
+        msg = mido.Message("note_on", note=note, velocity=velocity,
+                           channel=channel)
+    elif kind == "note_off":
+        msg = mido.Message("note_off", note=note, velocity=0, channel=channel)
+    elif kind == "control_change":
+        control = int(body.get("control", 1))
+        if not 0 <= control <= 127:
+            raise ValueError("bad control")
+        msg = mido.Message("control_change", control=control,
+                           value=velocity, channel=channel)
+    elif kind == "program_change":
+        program = int(body.get("program", 0))
+        if not 0 <= program <= 127:
+            raise ValueError("bad program")
+        msg = mido.Message("program_change", program=program, channel=channel)
+    elif kind == "pitchwheel":
+        pitch = max(-8192, min(8191, int(body.get("pitch", 0))))
+        msg = mido.Message("pitchwheel", pitch=pitch, channel=channel)
+    elif kind == "all_notes_off":
+        msg = mido.Message("control_change", control=123, value=0,
+                           channel=channel)
+    else:
+        raise ValueError("unsupported message type")
+
+    send_midi(msg)
+    return {"ok": True}
+
+
+def api_upload(handler):
+    name = os.path.basename(handler.headers.get("X-Filename", ""))
+    if not name.lower().endswith((".sf2", ".sf3")):
+        raise ValueError("file must end in .sf2 or .sf3")
+    name = re.sub(r"[^A-Za-z0-9._ -]", "_", name)
+    length = int(handler.headers.get("Content-Length", "0"))
+    if length <= 0 or length > MAX_UPLOAD:
+        raise ValueError("bad upload size")
+
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    dest = os.path.join(UPLOAD_DIR, name)
+    remaining = length
+    with open(dest + ".part", "wb") as fh:
+        while remaining > 0:
+            chunk = handler.rfile.read(min(1 << 20, remaining))
+            if not chunk:
+                raise ValueError("upload truncated")
+            fh.write(chunk)
+            remaining -= len(chunk)
+    os.replace(dest + ".part", dest)
+    return {"ok": True, "name": name, "path": dest, "size": length}
+
+
+def api_music_state():
+    return _player.snapshot()
+
+
+def api_music(body):
+    action = str((body or {}).get("action", ""))
+    return _player.handle(action)
+
+
+def api_music_upload(handler):
+    name = os.path.basename(handler.headers.get("X-Filename", ""))
+    length = int(handler.headers.get("Content-Length", "0"))
+    return _player.save_upload_stream(name, handler.rfile, length)
+
+
+# --------------------------------------------------------------------------- #
+# HTTP
+# --------------------------------------------------------------------------- #
+class Handler(BaseHTTPRequestHandler):
+    server_version = "piano-web/1.0"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _json(self, payload, code=200):
+        data = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _html(self, text, code=200):
+        data = text.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _body(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0 or length > 1 << 20:
+            return {}
+        try:
+            return json.loads(self.rfile.read(length) or b"{}")
+        except ValueError:
+            return {}
+
+    def do_GET(self):
+        if self.path in ("/", "/index.html"):
+            self._html(PAGE)
+        elif self.path == "/api/state":
+            try:
+                self._json(api_state())
+            except Exception as exc:        # noqa: BLE001
+                self._json({"error": str(exc)}, 500)
+        elif self.path == "/api/soundfonts":
+            cfg = load_config()
+            self._json({"soundfonts": soundfonts(),
+                        "current": cfg.get("soundfont")})
+        elif self.path == "/api/music":
+            try:
+                self._json(api_music_state())
+            except Exception as exc:        # noqa: BLE001
+                self._json({"error": str(exc)}, 500)
+        elif self.path == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+        else:
+            self._json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        try:
+            if self.path == "/api/service":
+                body = self._body()
+                self._json(api_service(body.get("action", "")))
+            elif self.path == "/api/config":
+                self._json(api_config(self._body()))
+            elif self.path == "/api/midi":
+                self._json(api_midi(self._body()))
+            elif self.path == "/api/upload":
+                self._json(api_upload(self))
+            elif self.path == "/api/music":
+                self._json(api_music(self._body()))
+            elif self.path == "/api/music/upload":
+                self._json(api_music_upload(self))
+            else:
+                self._json({"error": "not found"}, 404)
+        except ValueError as exc:
+            self._json({"error": str(exc)}, 400)
+        except Exception as exc:            # noqa: BLE001
+            self._json({"error": str(exc)}, 500)
+
+
+PAGE = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>piano.local</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --panel2: #1e222b;
+    --line: #2a2f3a; --text: #e8ecf3; --muted: #8e97a8;
+    --accent: #7ad1a8; --accent2: #6aa9ff; --bad: #f0736a; --warn: #f0c46a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: radial-gradient(1200px 600px at 20% -10%, #1b2430, #0f1115 60%);
+    color: var(--text); font: 15px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    padding: 28px 20px 60px;
+  }
+  h1 { font-size: 26px; margin: 0 0 2px; letter-spacing: .2px; }
+  h1 span { color: var(--accent); }
+  .sub { color: var(--muted); margin-bottom: 22px; font-size: 13.5px; }
+  .wrap { max-width: 1060px; margin: 0 auto; }
+  .grid { display: grid; gap: 16px; grid-template-columns: 1fr 1fr; }
+  @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; }
+  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .12em; color: var(--muted); margin: 0 0 14px; font-weight: 600; }
+  .pills { display: flex; flex-wrap: wrap; gap: 8px; }
+  .pill { display: inline-flex; align-items: center; gap: 7px; background: var(--panel2); border: 1px solid var(--line); border-radius: 999px; padding: 6px 12px; font-size: 13px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: var(--accent); box-shadow: 0 0 8px #7ad1a880; }
+  .dot.bad { background: var(--bad); }
+  .dot.warn { background: var(--warn); }
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  button {
+    font: inherit; font-size: 14px; cursor: pointer; color: var(--text);
+    background: var(--panel2); border: 1px solid var(--line); border-radius: 10px;
+    padding: 9px 14px; transition: .15s;
+  }
+  button:hover { background: #262b36; border-color: #3a4150; }
+  button.primary { background: #1d3b30; border-color: #2c5a48; color: #b8f0d6; }
+  button.primary:hover { background: #234a3b; }
+  button.danger { background: #3a2020; border-color: #5a2c2c; color: #f4b3ad; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  label.slider { display: block; margin: 4px 0 16px; }
+  label.slider .top { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+  label.slider b { color: var(--text); font-variant-numeric: tabular-nums; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  .sf { display: flex; flex-direction: column; gap: 8px; max-height: 250px; overflow: auto; }
+  .sf label { display: flex; gap: 10px; align-items: flex-start; background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; cursor: pointer; }
+  .sf label.current { border-color: #2c5a48; background: #182b24; }
+  .sf small { color: var(--muted); display: block; font-size: 11.5px; word-break: break-all; }
+  .sf input { margin-top: 4px; accent-color: var(--accent); }
+  .keys { position: relative; height: 132px; margin: 6px 0 4px; user-select: none; touch-action: none; }
+  .wh { position: absolute; bottom: 0; height: 100%; background: linear-gradient(#fbfcff, #d8dee9); border: 1px solid #aab3c2; border-radius: 0 0 7px 7px; width: calc(100% / 14); }
+  .wh.down { background: linear-gradient(#bfe9d4, #86c9aa); }
+  .bk { position: absolute; top: 0; height: 62%; background: linear-gradient(#22262e, #0c0e12); border: 1px solid #000; border-radius: 0 0 6px 6px; width: calc(100% / 14 * .62); z-index: 2; }
+  .bk.down { background: linear-gradient(#3d5f51, #234034); }
+  .wh span { position: absolute; bottom: 6px; left: 0; right: 0; text-align: center; font-size: 10.5px; color: #5d6878; }
+  pre.log { margin: 0; font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; color: #9fb0c6; background: #0b0d11; border: 1px solid var(--line); border-radius: 10px; padding: 12px; max-height: 240px; overflow: auto; white-space: pre-wrap; }
+  .toast { position: fixed; right: 18px; bottom: 18px; background: #1d3b30; border: 1px solid #2c5a48; color: #b8f0d6; padding: 11px 16px; border-radius: 10px; opacity: 0; transform: translateY(8px); transition: .25s; pointer-events: none; max-width: 60vw; }
+  .toast.show { opacity: 1; transform: none; }
+  .toast.err { background: #3a2020; border-color: #5a2c2c; color: #f4b3ad; }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 10px; }
+  .flexline { display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+  input[type=file] { display: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>piano<span>.local</span></h1>
+  <div class="sub">Komplete Kontrol A49 &rarr; FluidSynth &rarr; 3.5&nbsp;mm headphones</div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Status</h2>
+      <div class="pills" id="pills">
+        <span class="pill"><i class="dot" id="d-service"></i><span id="t-service">service</span></span>
+        <span class="pill"><i class="dot" id="d-kb"></i><span id="t-kb">keyboard</span></span>
+        <span class="pill"><i class="dot" id="d-synth"></i><span id="t-synth">synth</span></span>
+        <span class="pill"><i class="dot" id="d-sink"></i><span id="t-sink">output</span></span>
+      </div>
+      <div class="hint" id="sf-current"></div>
+      <div class="row" style="margin-top:16px">
+        <button class="primary" onclick="svc('start')">Start</button>
+        <button onclick="svc('restart')">Restart</button>
+        <button class="danger" onclick="svc('stop')">Stop</button>
+      </div>
+      <div class="hint">Restart reloads the soundfont and plays the ready chime.</div>
+    </div>
+
+    <div class="card">
+      <h2>Volume</h2>
+      <label class="slider">
+        <span class="top"><span>Master gain (synth)</span><b id="v-gain">–</b></span>
+        <input type="range" id="gain" min="0" max="3" step="0.05" value="0.7">
+      </label>
+      <label class="slider">
+        <span class="top"><span>Headphone volume</span><b id="v-vol">–</b></span>
+        <input type="range" id="vol" min="0" max="100" step="1" value="80">
+      </label>
+      <div class="row">
+        <button onclick="applyGain()">Apply gain</button>
+        <button onclick="applyVol()">Apply volume</button>
+        <label class="pill" style="cursor:pointer;margin-left:auto">
+          <input type="checkbox" id="chime" style="accent-color:var(--accent)"> ready chime
+        </label>
+      </div>
+      <div class="hint">Gain restarts FluidSynth. Headphone volume applies instantly.</div>
+    </div>
+
+    <div class="card">
+      <h2>Soundfonts</h2>
+      <div class="sf" id="sf-list"></div>
+      <div class="row" style="margin-top:12px">
+        <button class="primary" onclick="applySf()">Use selected</button>
+        <button onclick="document.getElementById('file').click()">Upload…</button>
+        <input type="file" id="file" accept=".sf2,.sf3" onchange="upload(this)">
+      </div>
+      <div class="hint" id="up"></div>
+    </div>
+
+    <div class="card">
+      <h2>Play</h2>
+      <div class="keys" id="keys"></div>
+      <div class="row" style="margin-top:12px">
+        <button onclick="chord()">Test chord</button>
+        <button onclick="panic()">All notes off</button>
+      </div>
+      <div class="hint">Click/tap the keys. Computer keys: <b>A W S E D F T G Y H U J K</b>.</div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:16px">
+    <h2>Music</h2>
+    <div class="pills" style="margin-bottom:10px">
+      <span class="pill"><i class="dot" id="d-music"></i><span id="t-music">stopped</span></span>
+      <span class="pill" id="music-source-pill" style="display:none"><span id="t-music-source"></span></span>
+    </div>
+    <div id="music-now" style="font-size:15px; margin-bottom:10px; min-height:22px; color:var(--text)">No track selected.</div>
+    <div class="row" style="margin-bottom:12px">
+      <button onclick="musicAction('start')">Restart</button>
+      <button class="primary" id="music-play" onclick="musicAction('play')">Play</button>
+      <button onclick="musicAction('next')">Next</button>
+      <button class="danger" onclick="musicAction('stop')">Stop</button>
+      <button onclick="musicAction('scan')" style="margin-left:auto">Rescan</button>
+    </div>
+    <div class="row" style="margin-bottom:12px">
+      <button onclick="document.getElementById('music-file').click()">Upload music…</button>
+      <input type="file" id="music-file" accept=".mp3,.flac,.wav,.ogg,.oga,.opus,.m4a,.aac,.wma,audio/*" multiple onchange="uploadMusic(this)">
+      <span class="hint" id="music-up" style="margin:0"></span>
+    </div>
+    <div class="sf" id="music-list" style="max-height:220px"></div>
+    <div class="hint">Plays through the Pi audio output (ffplay) and mixes with the piano. USB media are scanned on Rescan.</div>
+  </div>
+
+  <div class="card" style="margin-top:16px">
+    <div class="flexline"><h2 style="margin:0">Log</h2><button onclick="refreshAll()">Refresh</button></div>
+    <pre class="log" id="log"></pre>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let state = null, sfData = [], selSf = null, timer = null;
+
+function toast(msg, err) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.className = 'toast show' + (err ? ' err' : '');
+  clearTimeout(timer);
+  timer = setTimeout(() => t.className = 'toast' + (err ? ' err' : ''), 3200);
+}
+
+async function api(path, body, raw) {
+  const opts = { method: body === undefined ? 'GET' : 'POST',
+                 headers: {} };
+  if (body !== undefined && !raw) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  if (raw) opts.body = body;
+  const r = await fetch(path, opts);
+  const j = await r.json().catch(() => ({error: r.statusText}));
+  if (!r.ok || j.error) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+function dot(el, cls) { el.className = 'dot ' + cls; }
+
+async function refreshAll() {
+  try {
+    const s = await api('/api/state');
+    state = s;
+    dot($('d-service'), s.service === 'active' ? 'ok' : 'bad');
+    $('t-service').textContent = 'service: ' + s.service;
+    dot($('d-kb'), s.keyboard ? 'ok' : 'warn');
+    $('t-kb').textContent = s.keyboard ? 'keyboard: A49' : 'keyboard: none';
+    dot($('d-synth'), s.synth ? 'ok' : 'bad');
+    $('t-synth').textContent = s.synth ? 'synth: FluidSynth' : 'synth: off';
+    const sinkOk = s.sink && s.sink.includes('mailbox') && !s.mute;
+    dot($('d-sink'), sinkOk ? 'ok' : 'warn');
+    $('t-sink').textContent = sinkOk ? 'output: headphones' : 'output: ' + (s.sink || '?');
+
+    $('sf-current').textContent = 'Soundfont: ' + s.soundfont_name;
+    $('gain').value = s.config.gain;
+    $('v-gain').textContent = Number(s.config.gain).toFixed(2);
+    $('vol').value = s.config.sink_volume;
+    $('v-vol').textContent = s.config.sink_volume + '%';
+    $('chime').checked = !!s.config.chime;
+    $('log').textContent = (s.log || []).join('\n');
+    $('log').scrollTop = $('log').scrollHeight;
+  } catch (e) { /* keep last state */ }
+}
+
+async function loadSf() {
+  try {
+    const r = await api('/api/soundfonts');
+    sfData = r.soundfonts; selSf = r.current;
+    $('sf-list').innerHTML = sfData.map(f => `
+      <label class="${f.path === selSf ? 'current' : ''}" data-path="${f.path}">
+        <input type="radio" name="sf" value="${f.path}" ${f.path === selSf ? 'checked' : ''}>
+        <span style="flex:1"><b>${f.name}</b>
+        <small>${(f.size/1048576).toFixed(1)} MB &middot; ${f.dir}</small></span>
+      </label>`).join('') || '<div class="hint">No soundfonts found.</div>';
+    document.querySelectorAll('#sf-list label').forEach(l => {
+      l.onclick = () => { selSf = l.dataset.path; };
+    });
+  } catch (e) { /* ignore */ }
+}
+
+function numbered(v){ return Number(v).toFixed(2); }
+
+async function svc(action) {
+  const names = {start:'Start', stop:'Stop', restart:'Restart'};
+  try {
+    await api('/api/service', {action});
+    toast(names[action] + ' requested');
+    setTimeout(refreshAll, 800);
+    setTimeout(refreshAll, 6000);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function applyGain() {
+  try {
+    await api('/api/config', {gain: parseFloat($('gain').value)});
+    toast('Gain saved, synth restarting…');
+    setTimeout(refreshAll, 1500); setTimeout(refreshAll, 14000);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function applyVol() {
+  try {
+    await api('/api/config', {sink_volume: parseInt($('vol').value)});
+    toast('Volume applied');
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function applySf() {
+  if (!selSf) return;
+  try {
+    await api('/api/config', {soundfont: selSf});
+    toast('Soundfont set, synth restarting…');
+    setTimeout(refreshAll, 1500); setTimeout(refreshAll, 16000);
+    loadSf();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function upload(input) {
+  const f = input.files[0];
+  if (!f) return;
+  $('up').textContent = 'Uploading ' + f.name + '…';
+  try {
+    await api('/api/upload', f, true);
+    $('up').textContent = 'Uploaded. Select it and press “Use selected”.';
+    input.value = '';
+    loadSf();
+  } catch (e) {
+    $('up').textContent = e.message;
+    input.value = '';
+  }
+}
+
+$('chime').addEventListener('change', async e => {
+  try { await api('/api/config', {chime: e.target.checked}); toast('Chime ' + (e.target.checked ? 'on' : 'off')); }
+  catch (err) { toast(err.message, true); }
+});
+
+$('gain').addEventListener('input', e => $('v-gain').textContent = numbered(e.target.value));
+$('vol').addEventListener('input', e => $('v-vol').textContent = e.target.value + '%');
+
+// ---- on-screen keyboard ----
+const NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const WHITE = [0,2,4,5,7,9,11], BLACK = [1,3,6,8,10];
+const OCT = 2, BASE = 48;      // C3..B4
+const keysEl = $('keys');
+const pressed = new Set();
+
+for (let o = 0; o < OCT; o++) {
+  WHITE.forEach((semi, i) => {
+    const idx = o*7 + i, note = BASE + o*12 + semi;
+    const d = document.createElement('div');
+    d.className = 'wh'; d.style.left = (idx * (100/14)) + '%';
+    d.dataset.note = note;
+    d.innerHTML = '<span>' + NAMES[semi] + (Math.floor(note/12)-1) + '</span>';
+    keysEl.appendChild(d);
+  });
+  BLACK.forEach(semi => {
+    // white key index of the note just left of this black key
+    const leftWhite = WHITE.filter(w => w < semi).length;   // 1..5
+    const idx = o*7 + leftWhite;
+    const note = BASE + o*12 + semi;
+    const d = document.createElement('div');
+    d.className = 'bk';
+    d.style.left = 'calc(' + (idx * (100/14)) + '% - ' + (100/14*0.31) + '%)';
+    d.dataset.note = note;
+    keysEl.appendChild(d);
+  });
+}
+
+function noteOn(note, vel) {
+  if (pressed.has(note)) return;
+  pressed.add(note);
+  document.querySelectorAll('[data-note="'+note+'"]').forEach(e => e.classList.add('down'));
+  api('/api/midi', {type:'note_on', note, velocity: vel || 90}).catch(e => toast(e.message, true));
+}
+function noteOff(note) {
+  if (!pressed.has(note)) return;
+  pressed.delete(note);
+  document.querySelectorAll('[data-note="'+note+'"]').forEach(e => e.classList.remove('down'));
+  api('/api/midi', {type:'note_off', note}).catch(() => {});
+}
+
+keysEl.querySelectorAll('[data-note]').forEach(el => {
+  const n = parseInt(el.dataset.note);
+  el.addEventListener('pointerdown', e => { e.preventDefault(); el.setPointerCapture(e.pointerId); noteOn(n); });
+  el.addEventListener('pointerup', e => { e.preventDefault(); noteOff(n); });
+  el.addEventListener('pointercancel', () => noteOff(n));
+  el.addEventListener('pointerleave', e => { if (e.buttons === 0) noteOff(n); });
+});
+
+const KEYMAP = {a:0,w:1,s:2,e:3,d:4,f:5,t:6,g:7,y:8,h:9,u:10,j:11,k:12};
+document.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' || e.repeat) return;
+  const off = KEYMAP[e.key.toLowerCase()];
+  if (off !== undefined) { e.preventDefault(); noteOn(BASE + off, 90); }
+});
+document.addEventListener('keyup', e => {
+  const off = KEYMAP[e.key.toLowerCase()];
+  if (off !== undefined) noteOff(BASE + off);
+});
+
+function chord() {
+  [60, 64, 67, 72].forEach(n => noteOn(n, 85));
+  setTimeout(() => [60, 64, 67, 72].forEach(noteOff), 900);
+}
+function panic() {
+  pressed.forEach(n => noteOff(n));
+  api('/api/midi', {type:'all_notes_off'}).then(() => toast('All notes off')).catch(e => toast(e.message, true));
+}
+
+// ---- music player ----
+let musicState = null;
+
+function esc(s) {
+  return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function renderMusic(s) {
+  musicState = s;
+  const hasCurrent = s && s.current >= 0 && s.name;
+  const playing = !!(s && s.playing);
+  const paused = !!(s && s.paused);
+  dot($('d-music'), playing ? 'ok' : (paused ? 'warn' : ''));
+  $('t-music').textContent = playing ? 'playing' : (paused ? 'paused' : 'stopped');
+  $('music-play').textContent = playing ? 'Pause' : (paused ? 'Resume' : 'Play');
+  $('music-now').textContent = hasCurrent ? s.name : 'No track selected.';
+  const sp = $('music-source-pill');
+  if (hasCurrent && s.source) {
+    sp.style.display = '';
+    $('t-music-source').textContent = 'source: ' + s.source;
+  } else {
+    sp.style.display = 'none';
+  }
+
+  const tracks = (s && s.tracks) || [];
+  if (!tracks.length) {
+    $('music-list').innerHTML = '<div class="hint">No music files found. Upload audio or insert a USB stick and press Rescan.</div>';
+    return;
+  }
+  $('music-list').innerHTML = tracks.map((t, i) => {
+    const cur = s.current === i;
+    const prefix = cur ? (playing ? '&#9654; ' : (paused ? '&#10074;&#10074; ' : '&bull; ')) : '';
+    return `<div class="pill" style="border-radius:10px; justify-content:flex-start; ${cur ? 'border-color:#2c5a48; background:#182b24;' : ''}">
+      <span style="flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${prefix}${esc(t.name)}</span>
+      <small style="color:var(--muted); margin-left:10px">${esc(t.source)}</small>
+    </div>`;
+  }).join('');
+}
+
+async function loadMusic() {
+  try {
+    renderMusic(await api('/api/music'));
+  } catch (e) { /* keep last state */ }
+}
+
+async function musicAction(action) {
+  try {
+    renderMusic(await api('/api/music', {action}));
+  } catch (e) { toast(e.message, true); }
+}
+
+async function uploadMusic(input) {
+  const files = Array.from(input.files || []);
+  if (!files.length) return;
+  let ok = 0, lastErr = null;
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    $('music-up').textContent = 'Uploading ' + (i + 1) + '/' + files.length + ': ' + f.name + '…';
+    try {
+      const r = await fetch('/api/music/upload', {
+        method: 'POST',
+        headers: {'X-Filename': f.name, 'Content-Type': 'application/octet-stream'},
+        body: f
+      });
+      const j = await r.json().catch(() => ({error: r.statusText}));
+      if (!r.ok || j.error) throw new Error(j.error || r.statusText);
+      if (j.snapshot) renderMusic(j.snapshot);
+      ok++;
+    } catch (e) { lastErr = e; }
+  }
+  input.value = '';
+  if (lastErr && ok === 0) {
+    $('music-up').textContent = lastErr.message;
+    toast(lastErr.message, true);
+  } else if (lastErr) {
+    $('music-up').textContent = 'Uploaded ' + ok + '/' + files.length + ' files; last error: ' + lastErr.message;
+    toast('Some uploads failed', true);
+  } else {
+    $('music-up').textContent = 'Uploaded ' + ok + ' file' + (ok === 1 ? '' : 's') + '.';
+    toast('Music uploaded');
+  }
+  loadMusic();
+}
+
+refreshAll();
+loadSf();
+loadMusic();
+setInterval(refreshAll, 4000);
+setInterval(loadMusic, 4000);
+</script>
+</body>
+</html>
+"""
+
+
+def main():
+    port = int(os.environ.get("PIANO_WEB_PORT", "80"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    print(f"piano-web listening on 0.0.0.0:{port}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

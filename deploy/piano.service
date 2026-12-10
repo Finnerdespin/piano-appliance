@@ -1,0 +1,13 @@
+[Unit]
+Description=Piano (FluidSynth + Komplete Kontrol A49)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/home/finn/.local/bin/piano.py
+Restart=always
+RestartSec=3
+Nice=-5
+
+[Install]
+WantedBy=default.target

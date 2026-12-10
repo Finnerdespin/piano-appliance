@@ -1,0 +1,4 @@
+# SayoDevice Numpad MQ - let the desktop user read keys and use the vendor HID
+# interface (first step towards controlling the RGB lighting).
+KERNEL=="event*", SUBSYSTEM=="input", ATTRS{idVendor}=="8089", ATTRS{idProduct}=="0008", GROUP="finn", MODE="0660"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="8089", ATTRS{idProduct}=="0008", GROUP="finn", MODE="0660"
