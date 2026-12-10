@@ -177,12 +177,17 @@ When unlocked, digits **4**, **5** and **6** control the player:
 
 | Digit | Action |
 | --- | --- |
-| `4` (`KEY_KP4`) | restart the current track from the beginning |
+| `4` (`KEY_KP4`) | tap: restart the current track from the beginning |
+| `4` held ≥ 0.6 s | go back to the previous track |
 | `5` (`KEY_KP5`) | play / pause |
 | `6` (`KEY_KP6`) | skip to the next track |
 
 Because these are digit keys they still feed the PIN buffer; that is what lets
 you type a code containing 4, 5 or 6 on the same keys.
+
+The tap/hold split is decided on key release: `piano-pad.py` remembers when 4
+went down and, if it is still down after `HOLD_SECONDS` (0.6 s), sends `prev`
+instead of `start`. Holding a key while the pad is locked does nothing.
 
 ## Configuration
 
