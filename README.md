@@ -37,6 +37,8 @@ and the external `fluidsynth` / `ffmpeg` binaries.
   USB stick, play/pause/restart/skip.
 - **Physical remote** with 24 keys: volume, mute, chord, panic, chime, restart
   and the current track — guarded by a PIN.
+- **Everything about the pad is editable from the panel:** per-key actions,
+  the PIN code, and per-key RGB lighting.
 
 ## Hardware
 
@@ -55,7 +57,9 @@ and the external `fluidsynth` / `ffmpeg` binaries.
 | `piano-web.py` | HTTP panel + JSON API on port 80. System unit `piano-web.service` (runs as you, binds 80 via `CAP_NET_BIND_SERVICE`). |
 | `music_player.py` | Music library, `ffplay` playback, pause/resume, auto-advance, USB scan. |
 | `piano-pad.py` | Reads the numpad via `evdev`, handles the PIN gate and calls the API. User unit `piano-pad.service`. |
-| `keymap.json` | Numpad key → action map. |
+| `pad_config.py` | Shared numpad layout, action list, defaults and config paths, imported by both the daemon and the panel. |
+| `sayo_lights.py` | Per-key RGB lighting over the vendor HID interface (cmd 16, RAM only, no flash writes). |
+| `keymap.json` | Numpad key → action map (seed file; runtime copy in `~/.config/piano-pad/`). |
 | `deploy/` | systemd units and the udev rule. |
 | `install.sh` | Installs packages, scripts, units and udev rule. |
 
@@ -63,8 +67,9 @@ Runtime state lives outside the repo:
 
 ```
 ~/.config/piano/config.json        gain, soundfont, chime, sink volume
-~/.config/piano-pad/keymap.json    numpad bindings
+~/.config/piano-pad/keymap.json    numpad bindings (edited from the panel)
 ~/.config/piano-pad/code           optional PIN override (default 2327)
+~/.config/piano-pad/lights.json    last applied numpad colours, re-applied at boot
 ~/.local/share/piano/music/        uploaded music
 ~/.local/state/piano-fluidsynth.log
 ```
@@ -109,6 +114,11 @@ unauthenticated by design.
 | `POST /api/music` | `{"action": "play" \| "start" \| "next" \| "prev" \| "stop" \| "scan"}`, or `{"action": "select" \| "delete", "id": N}` |
 | `GET /api/music/download?id=N` | Download a library track as the original file. |
 | `POST /api/music/upload` | Audio upload (raw body + `X-Filename`, max 200 MB). |
+| `GET /api/pad` | Numpad positions, action list, current key map, whether a custom PIN is set. |
+| `POST /api/pad/keymap` | `{"keymap": {...}}` to save bindings, or `{"reset": true}` for defaults. Restarts the pad daemon. |
+| `POST /api/pad/code` | `{"code": "1234"}` (4–12 digits) to set the PIN, or `{"reset": true}` for `2327`. Restarts the pad daemon. |
+| `GET /api/pad/lights` | Current per-key RGB colours read back from the pad. |
+| `POST /api/pad/lights` | `{"all": [r,g,b]}`, `{"leds": {"0": [r,g,b], ...}}`, or `{"restore": true}` to re-apply saved colours. |
 
 `play` is a toggle: start when stopped, pause when playing, resume when
 paused. `start` restarts the current track from zero.
@@ -182,6 +192,27 @@ The code is resolved as:
 
 The code itself is never logged.
 
+### Editing keys, PIN and lights from the panel
+
+The **Numpad** card on `piano.local` edits everything above without touching
+files:
+
+- **Key map** — a dropdown per remappable key (the 10 digit positions stay
+  fixed: they feed the PIN and the music transport). *Save keys* writes
+  `~/.config/piano-pad/keymap.json` and restarts `piano-pad.service`, which
+  comes back locked. Unknown keys/actions and remapping a digit key are
+  rejected with HTTP 400.
+- **PIN code** — set a new 4–12 digit code or go back to the default `2327`.
+  The code is stored in `~/.config/piano-pad/code` (mode `0600`) and never
+  shown again; the panel only reports whether a custom code is set.
+- **Lights** — pick one colour (plus a brightness slider) for all 24 keys, or
+  a colour per key, or switch all lights off. Colours are written to the pad's
+  RAM over the vendor HID interface (`0xFF00` page, report `0x02`, cmd `16` —
+  read-modify-write per LED, forcing a static fixed colour). Nothing is written
+  to flash: unplug the pad and the stored lighting returns. The last applied
+  colours are kept in `~/.config/piano-pad/lights.json` and re-applied when
+  either the panel or the pad daemon starts, and with *Re-apply saved* any time.
+
 ### Music transport
 
 When unlocked, digits **4**, **5** and **6** control the player:
@@ -232,6 +263,13 @@ tail -f ~/.local/state/piano-fluidsynth.log
   lower period sizes trade latency for dropouts on a Pi.
 - **Numpad does nothing.** `ls -l /dev/input/by-id/*Sayo*` should be readable by
   your user. Re-apply the udev rule and replug the device.
+- **Lights cannot be edited.** The panel says "numpad not connected" when the
+  vendor HID interface (`input1`, e.g. `/dev/hidraw2`) is missing or not owned
+  by your group. Check the `hidraw*` line in `/etc/udev/rules.d/60-sayo-numpad.rules`,
+  run `sudo udevadm trigger --subsystem-match=hidraw --action=change`, and replug.
+  Lighting changes are RAM-only by design (no flash save), so they revert when
+  the pad loses power unless the panel re-applies `lights.json` — which it does
+  on startup.
 - **`piano.local` does not resolve.** Install `avahi-daemon`; some networks
   block multicast DNS, in which case use the Pi's IP address.
 

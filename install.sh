@@ -43,6 +43,8 @@ install -m 755 "$REPO_DIR/piano.py"      "$BIN_DIR/piano.py"
 install -m 755 "$REPO_DIR/piano-web.py"  "$BIN_DIR/piano-web.py"
 install -m 755 "$REPO_DIR/piano-pad.py"  "$BIN_DIR/piano-pad.py"
 install -m 644 "$REPO_DIR/music_player.py" "$BIN_DIR/music_player.py"
+install -m 644 "$REPO_DIR/pad_config.py"   "$BIN_DIR/pad_config.py"
+install -m 644 "$REPO_DIR/sayo_lights.py"  "$BIN_DIR/sayo_lights.py"
 
 # Keep local edits: only seed the sample files when they do not exist yet.
 [ -f "$CONFIG_DIR/config.json" ] || install -m 644 "$REPO_DIR/config.example.json" "$CONFIG_DIR/config.json"

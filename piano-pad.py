@@ -21,14 +21,19 @@ import time
 import urllib.error
 import urllib.request
 
-CONFIG_DIR = os.path.expanduser("~/.config/piano-pad")
-KEYMAP_PATH = os.path.join(CONFIG_DIR, "keymap.json")
-CODE_PATH = os.path.join(CONFIG_DIR, "code")
+from pad_config import (
+    CODE_PATH,
+    CONFIG_DIR,
+    DEFAULT_CODE,
+    DEFAULT_KEYMAP,
+    KEYMAP_PATH,
+)
+import sayo_lights
+
 PIANO_URL = os.environ.get("PIANO_URL", "http://piano.local")
 DEVICE_MATCH = os.environ.get("PIANO_PAD_MATCH", "SayoDevice Numpad")
 GRAB = os.environ.get("PIANO_PAD_GRAB", "0") in ("1", "yes", "true", "on")
 
-DEFAULT_CODE = "2327"
 DIGIT_KEYS = {
     "KEY_KP0": "0",
     "KEY_KP1": "1",
@@ -58,30 +63,7 @@ EVENT = struct.Struct("llHHi")          # struct input_event, 64-bit
 EV_KEY = 0x01
 EVIOCGRAB = 0x40044590                  # _IOW('E', 0x90, int)
 
-# Exact 4x6 layout of this pad.  Digit positions (71,72,73,75,76,77,79,80,81,82)
-# are intentionally left unmapped so the pad still types 0-9.
-DEFAULT_KEYMAP = {
-    # row 1:  s  i  u  r
-    "KEY_S": "volume_down",
-    "KEY_I": "volume_up",
-    "KEY_U": "chord",
-    "KEY_R": "panic",
-    # row 2:  >  /  b  x
-    "KEY_102ND": "toggle",
-    "KEY_KPSLASH": "restart",
-    "KEY_B": "chime",
-    "KEY_X": "mute",
-    # row 3 right column:  +
-    "KEY_KPPLUS": "volume_up",
-    # row 4 right column:  "
-    "KEY_3": "chord",
-    # row 5 right column:  '
-    "KEY_4": "panic",
-    # row 6:  0  .  NumLock  Enter
-    "KEY_COMMA": "toggle",
-    "KEY_NUMLOCK": "mute",
-    "KEY_KPENTER": "restart",
-}
+# DEFAULT_KEYMAP lives in pad_config.py so the web panel edits the same set.
 
 
 # --------------------------------------------------------------------------- #
@@ -224,6 +206,16 @@ ACTION_HANDLERS = {
         target=send_notes, args=([60, 64, 67, 72],), daemon=True).start(),
         log("test chord")),
     "chime": None,       # filled in below
+    "music_play": lambda: (api("/api/music", {"action": "play"}),
+                           log("music play/pause")),
+    "music_start": lambda: (api("/api/music", {"action": "start"}),
+                            log("music start")),
+    "music_next": lambda: (api("/api/music", {"action": "next"}),
+                           log("music next")),
+    "music_prev": lambda: (api("/api/music", {"action": "prev"}),
+                           log("music prev")),
+    "music_stop": lambda: (api("/api/music", {"action": "stop"}),
+                           log("music stop")),
 }
 
 
@@ -388,6 +380,12 @@ def daemon():
     locked = True
     entered = ""
     log(f"startup: {len(keymap)} keys mapped, target {PIANO_URL}, LOCKED")
+    try:
+        restored = sayo_lights.apply_saved()
+        if restored:
+            log(f"lights: restored saved colours on {restored} keys")
+    except (OSError, RuntimeError) as exc:
+        log(f"lights: not restored ({exc})")
     fds = {}
     seen = set()
     last_action = {}

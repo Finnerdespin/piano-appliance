@@ -18,6 +18,17 @@ from urllib.parse import parse_qs, quote, urlparse
 import mido
 
 from music_player import MAX_UPLOAD as MUSIC_MAX_UPLOAD, MusicPlayer
+import sayo_lights
+from pad_config import (
+    ACTIONS as PAD_ACTIONS,
+    CODE_PATH as PAD_CODE_PATH,
+    DEFAULT_KEYMAP as PAD_DEFAULT_KEYMAP,
+    KEYMAP_PATH as PAD_KEYMAP_PATH,
+    MAPPABLE_KEYS,
+    MAX_CODE_LEN,
+    MIN_CODE_LEN,
+    POSITIONS as PAD_POSITIONS,
+)
 
 CONFIG_DIR = os.path.expanduser("~/.config/piano")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
@@ -399,6 +410,138 @@ def api_music_upload(handler):
 
 
 # --------------------------------------------------------------------------- #
+# numpad configuration (key map + PIN code)
+# --------------------------------------------------------------------------- #
+def write_private(path, text, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def load_pad_keymap():
+    try:
+        with open(PAD_KEYMAP_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            return {k: v for k, v in data.items() if k in MAPPABLE_KEYS}
+    except (OSError, ValueError):
+        pass
+    return {k: v for k, v in PAD_DEFAULT_KEYMAP.items()}
+
+
+def api_pad():
+    return {
+        "keymap": load_pad_keymap(),
+        "positions": PAD_POSITIONS,
+        "actions": [{"id": k, "label": v} for k, v in PAD_ACTIONS.items()],
+        "code": {"custom": os.path.exists(PAD_CODE_PATH)},
+        "led_count": sayo_lights.LED_COUNT,
+    }
+
+
+def restart_pad():
+    rc, out, err = userctl("restart", "piano-pad.service")
+    if rc != 0:
+        raise RuntimeError(
+            "could not restart piano-pad.service: " + (err.strip() or out.strip())
+        )
+
+
+def api_pad_keymap(body):
+    body = body or {}
+    if body.get("reset"):
+        mapping = dict(PAD_DEFAULT_KEYMAP)
+    else:
+        incoming = body.get("keymap")
+        if not isinstance(incoming, dict):
+            raise ValueError("keymap must be an object")
+        mapping = {}
+        for key, action in incoming.items():
+            if key not in MAPPABLE_KEYS:
+                raise ValueError(f"cannot remap {key}")
+            action = str(action or "")
+            if not action:
+                continue
+            if action not in PAD_ACTIONS:
+                raise ValueError(f"unknown action: {action}")
+            mapping[key] = action
+    write_private(PAD_KEYMAP_PATH,
+                  json.dumps(mapping, indent=2, sort_keys=True) + "\n")
+    restart_pad()
+    return api_pad()
+
+
+def api_pad_code(body):
+    body = body or {}
+    if body.get("reset"):
+        try:
+            os.remove(PAD_CODE_PATH)
+        except FileNotFoundError:
+            pass
+    else:
+        code = str(body.get("code", "")).strip()
+        if (not code.isdigit()
+                or not MIN_CODE_LEN <= len(code) <= MAX_CODE_LEN):
+            raise ValueError(
+                f"code must be {MIN_CODE_LEN}-{MAX_CODE_LEN} digits")
+        write_private(PAD_CODE_PATH, code + "\n", 0o600)
+    restart_pad()
+    return {"ok": True, "code": {"custom": os.path.exists(PAD_CODE_PATH)}}
+
+
+def api_pad_lights():
+    node = sayo_lights.find_node()
+    out = {
+        "available": node is not None,
+        "node": node,
+        "count": sayo_lights.LED_COUNT,
+        "leds": [],
+        "saved": bool(sayo_lights.load_saved()),
+    }
+    if node is not None:
+        try:
+            out["leds"] = sayo_lights.read_all()
+        except (OSError, RuntimeError) as exc:
+            out["error"] = str(exc)
+    return out
+
+
+def api_pad_lights_set(body):
+    body = body or {}
+    count = sayo_lights.LED_COUNT
+    if body.get("restore"):
+        colors = sayo_lights.load_saved()
+        if not colors:
+            raise ValueError("no saved lighting yet — apply a colour first")
+    elif "all" in body:
+        rgb = sayo_lights.clamp_rgb(body["all"])
+        colors = {i: rgb for i in range(count)}
+        sayo_lights.save(colors)
+    elif isinstance(body.get("leds"), dict):
+        colors = {}
+        for key, rgb in body["leds"].items():
+            try:
+                index = int(key)
+            except (TypeError, ValueError):
+                raise ValueError(f"bad LED index: {key}") from None
+            if not 0 <= index < count:
+                raise ValueError(f"bad LED index: {index}")
+            colors[index] = sayo_lights.clamp_rgb(rgb)
+        merged = sayo_lights.load_saved()
+        merged.update(colors)
+        sayo_lights.save(merged)
+    else:
+        raise ValueError("expected 'all', 'leds' or 'restore'")
+    written = sayo_lights.apply(colors)
+    result = api_pad_lights()
+    result["written"] = written
+    return result
+
+
+# --------------------------------------------------------------------------- #
 # HTTP
 # --------------------------------------------------------------------------- #
 class Handler(BaseHTTPRequestHandler):
@@ -453,6 +596,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(api_music_state())
             except Exception as exc:        # noqa: BLE001
                 self._json({"error": str(exc)}, 500)
+        elif self.path == "/api/pad":
+            try:
+                self._json(api_pad())
+            except Exception as exc:        # noqa: BLE001
+                self._json({"error": str(exc)}, 500)
+        elif self.path == "/api/pad/lights":
+            try:
+                self._json(api_pad_lights())
+            except Exception as exc:        # noqa: BLE001
+                self._json({"error": str(exc)}, 500)
         elif self.path == "/favicon.ico":
             self.send_response(204)
             self.end_headers()
@@ -474,6 +627,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(api_music(self._body()))
             elif self.path == "/api/music/upload":
                 self._json(api_music_upload(self))
+            elif self.path == "/api/pad/keymap":
+                self._json(api_pad_keymap(self._body()))
+            elif self.path == "/api/pad/code":
+                self._json(api_pad_code(self._body()))
+            elif self.path == "/api/pad/lights":
+                self._json(api_pad_lights_set(self._body()))
             else:
                 self._json({"error": "not found"}, 404)
         except ValueError as exc:
@@ -547,6 +706,23 @@ PAGE = r"""<!doctype html>
   .hint { color: var(--muted); font-size: 12px; margin-top: 10px; }
   .flexline { display: flex; gap: 12px; align-items: center; justify-content: space-between; }
   input[type=file] { display: none; }
+  select, input[type=text], input[type=password] {
+    font: inherit; font-size: 13px; color: var(--text); background: var(--panel2);
+    border: 1px solid var(--line); border-radius: 8px; padding: 7px 8px; max-width: 100%;
+  }
+  select:focus, input[type=text]:focus, input[type=password]:focus { outline: 1px solid var(--accent); }
+  .pad-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  @media (max-width: 560px) { .pad-grid { grid-template-columns: repeat(2, 1fr); } }
+  .pad-cell { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 8px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .pad-cell.fixed { opacity: .72; }
+  .pad-key { font: 600 12px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--accent); }
+  .pad-cell small { color: var(--muted); font-size: 10.5px; line-height: 1.25; }
+  .pad-code-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .pad-code-row input { width: 150px; }
+  .pad-state { color: var(--muted); font-size: 12px; margin-top: 8px; }
+  input[type=color] { width: 38px; height: 26px; padding: 0; border: 1px solid var(--line); border-radius: 6px; background: var(--panel2); }
+  .pad-cell input[type=color] { width: 100%; height: 20px; }
+  input[type=range] { accent-color: var(--accent); }
 </style>
 </head>
 <body>
@@ -635,6 +811,44 @@ PAGE = r"""<!doctype html>
     </div>
     <div class="sf" id="music-list" style="max-height:220px"></div>
     <div class="hint">Click a track to jump to it, download it or delete it. Playback mixes with the piano; USB media are scanned on Rescan.</div>
+  </div>
+
+  <div class="card" style="margin-top:16px">
+    <h2>Numpad</h2>
+    <div class="hint" style="margin:0 0 12px">Pick an action for each key. Digit keys are fixed: they feed the PIN and control music (4 = restart, hold = previous; 5 = play/pause; 6 = next).</div>
+    <div class="pad-grid" id="pad-grid"></div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" onclick="savePad()">Save keys</button>
+      <button onclick="resetPad()">Reset keys</button>
+      <span class="hint" id="pad-saved" style="margin:0"></span>
+    </div>
+    <div style="border-top:1px solid var(--line); margin:16px 0"></div>
+    <div class="flexline" style="margin-bottom:8px">
+      <div style="font-size:13px">Lights</div>
+      <span class="hint" id="pad-light-state" style="margin:0"></span>
+    </div>
+    <div class="pad-code-row">
+      <label class="hint" style="margin:0">All keys</label>
+      <input type="color" id="pad-light-colour" value="#ffffff">
+      <label class="hint" style="margin:0">Brightness</label>
+      <input type="range" id="pad-light-bright" min="5" max="100" value="100" style="width:130px" oninput="$('pad-light-bright-v').textContent=this.value+'%'">
+      <span class="hint" id="pad-light-bright-v" style="margin:0">100%</span>
+      <button class="primary" onclick="applyLightsAll()">Apply to all</button>
+      <button onclick="applyLightsGrid()">Apply per-key colours</button>
+      <button onclick="applyLightsOff()">All off</button>
+      <button onclick="restoreLights()">Re-apply saved</button>
+      <button onclick="loadLights()">Refresh</button>
+    </div>
+    <div class="hint">Colours under each key are sent to the pad's RAM only (no flash write). The last applied colours are saved and re-applied when the panel or the pad starts.</div>
+    <div style="border-top:1px solid var(--line); margin:16px 0"></div>
+    <div style="font-size:13px; margin-bottom:8px">PIN code</div>
+    <div class="pad-code-row">
+      <input type="password" id="pad-code" inputmode="numeric" autocomplete="new-password" placeholder="new code" maxlength="12">
+      <button class="primary" onclick="saveCode()">Save code</button>
+      <button onclick="resetCode()">Use default</button>
+    </div>
+    <div class="pad-state" id="pad-code-state"></div>
+    <div class="hint">Changes are written to ~/.config/piano-pad/ and the pad service restarts locked. The code itself is never shown again.</div>
   </div>
 
   <div class="card" style="margin-top:16px">
@@ -943,6 +1157,167 @@ async function musicAction(action) {
   } catch (e) { toast(e.message, true); }
 }
 
+// ---- numpad: key map, PIN and lights ----
+let padData = null, padLights = null;
+
+function rgbHex(r, g, b) {
+  const h = n => Math.max(0, Math.min(255, Number(n) || 0)).toString(16).padStart(2, '0');
+  return '#' + h(r) + h(g) + h(b);
+}
+
+function hexRgb(hex) {
+  const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(hex || ''));
+  if (!m) return [255, 255, 255];
+  return [parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16)];
+}
+
+function paintLights() {
+  const map = new Map(((padLights && padLights.leds) || []).map(l => [l.id, l]));
+  document.querySelectorAll('#pad-grid input.pad-colour').forEach(inp => {
+    const led = map.get(Number(inp.dataset.led));
+    if (led) inp.value = rgbHex(led.r, led.g, led.b);
+  });
+  const el = $('pad-light-state');
+  if (!padLights || !padLights.available) {
+    el.textContent = 'numpad not connected';
+  } else if (padLights.error) {
+    el.textContent = padLights.error;
+  } else {
+    el.textContent = 'connected · ' + (padLights.leds || []).length + ' keys';
+  }
+}
+
+function renderPad() {
+  if (!padData) return;
+  const km = padData.keymap || {};
+  const actions = padData.actions || [];
+  $('pad-grid').innerHTML = (padData.positions || []).map(p => {
+    let control;
+    if (p.fixed) {
+      control = `<div class="hint" style="margin:0;font-size:11px">${esc(p.note || 'fixed')}</div>`;
+    } else {
+      const opts = ['<option value="">—</option>'].concat(actions.map(a =>
+        `<option value="${esc(a.id)}"${km[p.key] === a.id ? ' selected' : ''}>${esc(a.label)}</option>`
+      )).join('');
+      control = `<select data-key="${esc(p.key)}" onchange="$('pad-saved').textContent='unsaved'">${opts}</select>`;
+    }
+    return `<div class="pad-cell${p.fixed ? ' fixed' : ''}">
+      <div class="pad-key">${esc(p.label)} <span style="color:var(--muted);font-weight:400">#${p.pos}</span></div>
+      ${control}
+      <input type="color" class="pad-colour" data-led="${p.pos - 1}" title="light for key ${p.pos}" onchange="$('pad-light-state').textContent='unsaved colours'">
+    </div>`;
+  }).join('');
+  paintLights();
+  $('pad-code-state').textContent = padData.code && padData.code.custom
+    ? 'custom code set' : 'default code (2327)';
+}
+
+async function loadPad() {
+  try {
+    padData = await api('/api/pad');
+    renderPad();
+  } catch (e) { toast(e.message, true); }
+  await loadLights();
+}
+
+async function loadLights() {
+  try {
+    padLights = await api('/api/pad/lights');
+  } catch (e) {
+    padLights = {available: false, error: e.message, leds: []};
+  }
+  paintLights();
+}
+
+async function savePad() {
+  const keymap = {};
+  document.querySelectorAll('#pad-grid select[data-key]').forEach(s => {
+    if (s.value) keymap[s.dataset.key] = s.value;
+  });
+  try {
+    padData = await api('/api/pad/keymap', {keymap});
+    renderPad();
+    $('pad-saved').textContent = 'Saved · pad restarted locked';
+    toast('Numpad keys saved');
+  } catch (e) { toast(e.message, true); }
+}
+
+async function resetPad() {
+  if (!confirm('Restore the default key map?')) return;
+  try {
+    padData = await api('/api/pad/keymap', {reset: true});
+    renderPad();
+    $('pad-saved').textContent = 'Defaults restored';
+    toast('Default keys restored');
+  } catch (e) { toast(e.message, true); }
+}
+
+async function saveCode() {
+  const code = $('pad-code').value.trim();
+  if (!/^\d{4,12}$/.test(code)) {
+    toast('Code must be 4–12 digits', true);
+    return;
+  }
+  try {
+    const r = await api('/api/pad/code', {code});
+    $('pad-code').value = '';
+    padData.code = r.code;
+    $('pad-code-state').textContent = 'custom code set';
+    toast('PIN code saved · pad locked');
+  } catch (e) { toast(e.message, true); }
+}
+
+async function resetCode() {
+  if (!confirm('Use the default code 2327?')) return;
+  try {
+    const r = await api('/api/pad/code', {reset: true});
+    padData.code = r.code;
+    $('pad-code-state').textContent = 'default code (2327)';
+    toast('Default code restored · pad locked');
+  } catch (e) { toast(e.message, true); }
+}
+
+function scaledColour(hex) {
+  const pct = Number($('pad-light-bright').value) || 100;
+  return hexRgb(hex).map(v => Math.round(v * pct / 100));
+}
+
+async function applyLightsAll() {
+  try {
+    padLights = await api('/api/pad/lights', {all: scaledColour($('pad-light-colour').value)});
+    paintLights();
+    toast('Lights applied to all keys');
+  } catch (e) { toast(e.message, true); }
+}
+
+async function applyLightsGrid() {
+  const leds = {};
+  document.querySelectorAll('#pad-grid input.pad-colour').forEach(inp => {
+    leds[inp.dataset.led] = hexRgb(inp.value);
+  });
+  try {
+    padLights = await api('/api/pad/lights', {leds});
+    paintLights();
+    toast('Per-key colours applied');
+  } catch (e) { toast(e.message, true); }
+}
+
+async function applyLightsOff() {
+  try {
+    padLights = await api('/api/pad/lights', {all: [0, 0, 0]});
+    paintLights();
+    toast('Lights off');
+  } catch (e) { toast(e.message, true); }
+}
+
+async function restoreLights() {
+  try {
+    padLights = await api('/api/pad/lights', {restore: true});
+    paintLights();
+    toast('Saved colours restored');
+  } catch (e) { toast(e.message, true); }
+}
+
 async function uploadMusic(input) {
   const files = Array.from(input.files || []);
   if (!files.length) return;
@@ -979,6 +1354,7 @@ async function uploadMusic(input) {
 refreshAll();
 loadSf();
 loadMusic();
+loadPad();
 setInterval(refreshAll, 4000);
 setInterval(loadMusic, 4000);
 </script>
@@ -989,6 +1365,10 @@ setInterval(loadMusic, 4000);
 
 def main():
     port = int(os.environ.get("PIANO_WEB_PORT", "80"))
+    try:
+        sayo_lights.apply_saved()
+    except (OSError, RuntimeError):
+        pass
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     print(f"piano-web listening on 0.0.0.0:{port}", flush=True)
     server.serve_forever()
