@@ -74,6 +74,21 @@ _player = MusicPlayer()
 # it resumed on power-on).  Module global, set/cleared by api_power().
 _power_was_playing = False
 SELFUPDATE_PATH = os.environ.get("PIANO_SELFUPDATE", "/usr/local/bin/piano-selfupdate")
+WIFI_HELPER_PATH = os.environ.get("PIANO_WIFI_HELPER",
+                                  "/usr/local/bin/piano-wifi-hotspot")
+WIFI_HOTSPOT_ID = "PianoHotspot"
+WIFI_HOTSPOT_ADDR = "10.42.0.1"
+
+
+def _spawn_detached(path):
+    try:
+        subprocess.Popen(
+            ["sudo", "-n", path],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        return True
+    except OSError:
+        return False
 
 
 def _spawn_selfupdate():
@@ -83,18 +98,26 @@ def _spawn_selfupdate():
     the latest git master and reinstalls/restarts everything, so the Pi
     updates itself without anyone SSH-ing in.
     """
-    try:
-        subprocess.Popen(
-            ["sudo", "-n", SELFUPDATE_PATH],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True)
-        return True
-    except OSError:
-        return False
+    return _spawn_detached(SELFUPDATE_PATH)
 
 
 def api_update():
     return {"ok": True, "started": _spawn_selfupdate()}
+
+
+def _wifi_hotspot_active():
+    rc, out, _ = run(["nmcli", "-t", "-f", "NAME", "connection", "show",
+                      "--active"], timeout=3)
+    return rc == 0 and WIFI_HOTSPOT_ID in (out or "").splitlines()
+
+
+def api_wifi():
+    """Toggle the local (internet-less) WiFi hotspot via the root helper."""
+    if not os.path.isfile(WIFI_HELPER_PATH):
+        return {"ok": False, "started": False,
+                "error": "wifi hotspot helper not installed yet"}
+    return {"ok": True, "started": _spawn_detached(WIFI_HELPER_PATH),
+            "addr": WIFI_HOTSPOT_ADDR}
 
 
 # --------------------------------------------------------------------------- #
@@ -894,6 +917,7 @@ def api_health():
         "pad_locked": (load_pad_status() or {}).get("locked"),
         "volume_mode": cfg.get("volume_mode", "master"),
         "power": cfg.get("power", "on"),
+        "wifi_hotspot": _wifi_hotspot_active(),
         "pad_code_custom": os.path.exists(PAD_CODE_PATH),
         "web_pin_set": web_pin_set(),
         "lights_saved": bool(sayo_lights.load_saved()),
@@ -1061,6 +1085,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(api_power(self._body()))
             elif self.path == "/api/update":
                 self._json(api_update())
+            elif self.path == "/api/wifi":
+                self._json(api_wifi())
             elif self.path == "/api/reset":
                 self._json(api_reset_defaults())
             else:
@@ -1335,6 +1361,7 @@ PAGE = r"""<!doctype html>
       <span class="pill"><span class="dot ok" id="power-dot"></span><span id="power-state">on</span></span>
       <button id="power-toggle" onclick="togglePower()">Power off</button>
       <button onclick="checkUpdates()">Check for updates</button>
+      <button onclick="toggleWifi()">WiFi hotspot</button>
       <span class="hint" style="margin:0">Stops/starts the piano (and pauses/resumes music); the Pi and panel stay up. The pad Enter key does the same.</span>
     </div>
   </div>
@@ -1930,6 +1957,7 @@ async function loadHealth() {
       'piano service: ' + h.piano_service + '    pad service: ' + h.pad_service + '    web service: ' + h.web_service,
       'numpad: ' + (h.pad_connected ? 'connected (' + h.pad_node + ')' : 'not connected')
         + '    pad: ' + (h.pad_locked == null ? '?' : (h.pad_locked ? 'locked' : 'unlocked'))
+        + '    hotspot: ' + (h.wifi_hotspot ? 'on (Piano @ 10.42.0.1)' : 'off')
         + '    pad PIN: ' + (h.pad_code_custom ? 'custom' : 'default 2327')
         + '    panel PIN: ' + (h.web_pin_set ? 'set' : 'not set'),
       'lights saved: ' + (h.lights_saved ? 'yes' : 'no')
@@ -1962,6 +1990,15 @@ async function checkUpdates() {
     const r = await api('/api/update', {});
     toast(r.started ? 'Self-update started — watch piano-update.log; services will restart'
                     : 'Self-update helper not available on this Pi yet');
+  } catch (e) { toast(e.message, true); }
+}
+
+async function toggleWifi() {
+  try {
+    const r = await api('/api/wifi', {});
+    toast(r.started ? 'WiFi hotspot toggled — join "Piano" (piano1234), then piano.local or 10.42.0.1'
+                    : 'WiFi hotspot helper not available on this Pi yet');
+    setTimeout(loadHealth, 3000);
   } catch (e) { toast(e.message, true); }
 }
 

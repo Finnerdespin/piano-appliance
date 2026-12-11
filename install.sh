@@ -75,6 +75,7 @@ sudo udevadm trigger --subsystem-match=hidraw --action=change
 
 echo "==> Installing the git self-update helper (pad Enter key / panel button)"
 sudo install -m 755 "$REPO_DIR/deploy/piano-selfupdate.sh" /usr/local/bin/piano-selfupdate
+sudo install -m 755 "$REPO_DIR/deploy/piano-wifi-hotspot.sh" /usr/local/bin/piano-wifi-hotspot
 sed -e "s#__APP_USER__#$USER_NAME#g" "$REPO_DIR/deploy/piano-selfupdate.sudoers" \
   | sudo tee /etc/sudoers.d/piano-selfupdate >/dev/null
 sudo chmod 440 /etc/sudoers.d/piano-selfupdate

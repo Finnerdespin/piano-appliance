@@ -440,6 +440,31 @@ def spawn_selfupdate():
     log("self-update: helper started (git pull + reinstall + restart)")
 
 
+WIFI_HELPER_PATH = os.environ.get("PIANO_WIFI_HELPER",
+                                  "/usr/local/bin/piano-wifi-hotspot")
+
+
+def spawn_wifi_hotspot():
+    """Toggle the Pi's local WiFi hotspot via the root helper (detached).
+
+    The hotspot is a plain local subnet at 10.42.0.1 — no internet through
+    it — mainly so a phone/laptop can reach piano.local anywhere.
+    """
+    if not os.path.isfile(WIFI_HELPER_PATH):
+        log("wifi hotspot: helper not installed yet (deployed with update)")
+        return False
+    try:
+        subprocess.Popen(
+            ["sudo", "-n", WIFI_HELPER_PATH],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+    except OSError as exc:
+        log(f"wifi hotspot: could not start helper ({exc})")
+        return False
+    log("wifi hotspot toggle requested (see piano-wifi.log)")
+    return True
+
+
 def execute_factory_reset():
     """POST the factory reset.  Only called after PIN re-entry confirmation."""
     try:
@@ -878,6 +903,15 @@ def daemon():
                     # Waking up also checks git for updates and applies
                     # them itself — no SSH needed from another machine.
                     spawn_selfupdate()
+                continue
+            if act == "wifi_hotspot":
+                # Local WiFi hotspot: works while locked and while the
+                # appliance is off, like the power key.
+                stamp = time.monotonic()
+                if stamp - last_action.get(key, 0) < 0.08:
+                    continue
+                last_action[key] = stamp
+                spawn_wifi_hotspot()
                 continue
             if power_off:
                 # Digits above may still feed the PIN buffer, but all other

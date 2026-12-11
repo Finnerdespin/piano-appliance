@@ -76,7 +76,8 @@ DEFAULT_KEYMAP = {
     "KEY_3": "restart",
     # row 5 right column:  '
     "KEY_4": "reset_defaults",
-    # row 6 (. NumLock Enter): Enter toggles the whole appliance off/on
+    # row 6: 0(DIGIT) . NumLock Enter
+    "KEY_NUMLOCK": "wifi_hotspot",
     "KEY_KPENTER": "power_toggle",
 }
 
@@ -101,4 +102,5 @@ ACTIONS = {
     "music_prev": "Music: previous track",
     "music_stop": "Music: stop",
     "power_toggle": "Power off/on (appliance)",
+    "wifi_hotspot": "Toggle local WiFi hotspot (no internet)",
 }

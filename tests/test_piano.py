@@ -618,6 +618,14 @@ class ResetGateTests(unittest.TestCase):
         self.assertEqual(self.pad.RESET_FLASH_RGB, [255, 0, 0])
         self.assertEqual(self.pad.RESET_FLASH_OFF_RGB, [0, 0, 0])
 
+    def test_spawn_wifi_hotspot_missing_helper(self):
+        old = self.pad.WIFI_HELPER_PATH
+        self.pad.WIFI_HELPER_PATH = "/nonexistent/piano-wifi-hotspot"
+        try:
+            self.assertFalse(self.pad.spawn_wifi_hotspot())
+        finally:
+            self.pad.WIFI_HELPER_PATH = old
+
     def test_wifi_choice_logic(self):
         choose = self.pad.choose_wifi_command
         self.assertEqual(self.pad.WIFI_SSID, "Hackernet")
@@ -909,6 +917,21 @@ class WebPowerTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertTrue(result["started"])
         self.assertEqual(calls, [True])
+
+    def test_api_wifi_spawns_hotspot_helper(self):
+        web = self.web
+        old_path, old_spawn = web.WIFI_HELPER_PATH, web._spawn_detached
+        web.WIFI_HELPER_PATH = __file__          # exists -> helper "installed"
+        spawned = []
+        web._spawn_detached = lambda path: spawned.append(path) or True
+        try:
+            result = web.api_wifi()
+        finally:
+            web.WIFI_HELPER_PATH, web._spawn_detached = old_path, old_spawn
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["started"])
+        self.assertEqual(result["addr"], "10.42.0.1")
+        self.assertEqual(len(spawned), 1)
 
 if __name__ == "__main__":
     unittest.main()

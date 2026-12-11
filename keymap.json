@@ -7,6 +7,7 @@
   "KEY_KPSLASH": "music_start",
   "KEY_KPENTER": "power_toggle",
   "KEY_KPPLUS": "toggle",
+  "KEY_NUMLOCK": "wifi_hotspot",
   "KEY_R": "mute",
   "KEY_S": "volume_down",
   "KEY_U": "volume_switch",

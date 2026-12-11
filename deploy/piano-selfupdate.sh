@@ -135,6 +135,7 @@ for rule in 60-sayo-numpad.rules 29-komplete-kontrol.rules; do
 done
 
 install -m 755 deploy/piano-selfupdate.sh /usr/local/bin/piano-selfupdate
+install -m 755 deploy/piano-wifi-hotspot.sh /usr/local/bin/piano-wifi-hotspot
 sed -e "s#__APP_USER__#$APP_USER#g" deploy/piano-selfupdate.sudoers > /tmp/piano-selfupdate.sudoers.tmp
 visudo -cf /tmp/piano-selfupdate.sudoers.tmp >/dev/null
 install -m 440 /tmp/piano-selfupdate.sudoers.tmp /etc/sudoers.d/piano-selfupdate

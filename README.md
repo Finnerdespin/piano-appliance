@@ -285,6 +285,16 @@ rules and restarts the services. The panel's *Check for updates* button
 `~/.local/state/piano-update.log` — after the one-time install of this
 helper, the Pi updates itself; nobody needs to SSH in to update it.
 
+Position 23 (`NumLock`) toggles a **local WiFi hotspot** on the Pi:
+SSID `Piano`, password `piano1234` (override in
+`~/.config/piano/wifi.json`), address `10.42.0.1`. It is a plain local
+subnet with no gateway and no internet routing — clients reach
+`piano.local`/`10.42.0.1` directly, which is handy away from any network.
+It works while locked and while the appliance is off; the panel's
+*WiFi hotspot* button and the System health readout do the same. Note
+the Pi has one WiFi radio: starting the hotspot may drop a station
+connection (e.g. Hackernet) on the same interface.
+
 ### Music transport
 
 When unlocked, the four keys in row 2 (positions 5–8) control the player —
