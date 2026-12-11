@@ -48,12 +48,15 @@ CHIME_VELOCITY = 50
 
 # The A49's first two knobs become volume controls in MIDI mode (page 1:
 # CC 14/15, page 2: CC 22/23 — see kontrol-rs doc/Captured_Codes.md).
-# Knob 1 -> piano (sink) volume, knob 2 -> music volume.  Values are
-# absolute knob positions; we apply them relatively (delta from the previous
-# message for that CC, wrapped at 128) so there is no jump to the knob's
-# resting position, and swallow these CCs instead of forwarding them.
-# Everything else — including CC 1 from the mod wheel — passes through.
-KNOB_CC = {14: "piano", 22: "piano", 15: "music", 23: "music"}
+# What they steer is the knob_mode config ("both" | "piano" | "music"),
+# cycled by the numpad SWITCH key or the panel: in "both" (the startup
+# default) knob 1 is the piano volume and knob 2 the music volume; in
+# "piano"/"music" both knobs steer that one volume.  Values are absolute
+# knob positions; we apply them relatively (delta from the previous message
+# for that CC, wrapped at 128) so there is no jump to the knob's resting
+# position, and swallow these CCs instead of forwarding them.  Everything
+# else — including CC 1 from the mod wheel — passes through unchanged.
+KNOBS = {14: 0, 22: 0, 15: 1, 23: 1}       # CC -> knob index (0 or 1)
 PERCENT_PER_STEP = 2
 PIANO_URL = os.environ.get("PIANO_URL", "http://127.0.0.1").rstrip("/")
 
@@ -144,10 +147,30 @@ def play_ready_chime(port):
 def _api_json(path, body=None):
     data = json.dumps(body).encode() if body is not None else None
     headers = {"Content-Type": "application/json"} if data else {}
+    try:
+        with open(os.path.expanduser("~/.config/piano/web-pin"),
+                  encoding="utf-8") as fh:
+            pin = fh.read().strip()
+        if pin:
+            headers["X-Piano-Pin"] = pin
+    except OSError:
+        pass
     req = urllib.request.Request(PIANO_URL + path, data=data, headers=headers,
                                  method="POST" if data else "GET")
     with urllib.request.urlopen(req, timeout=3) as resp:
         return json.loads(resp.read() or b"{}")
+
+
+def knob_target(control, mode):
+    """Which volume ('piano'/'music') a knob CC steers in the given mode."""
+    index = KNOBS.get(control)
+    if index is None:
+        return None
+    if mode == "piano":
+        return "piano"
+    if mode == "music":
+        return "music"
+    return "piano" if index == 0 else "music"      # "both" (default)
 
 
 class KnobVolumes:
@@ -163,8 +186,7 @@ class KnobVolumes:
 
     def feed(self, control, value):
         """Record one knob CC.  Returns True when the message is swallowed."""
-        target = KNOB_CC.get(control)
-        if target is None:
+        if control not in KNOBS:
             return False
         with self._lock:
             prev = self._last_raw.get(control)
@@ -178,19 +200,28 @@ class KnobVolumes:
             delta += 128
         delta = max(-15, min(15, delta))
         if delta:
-            self._queue.put((target, delta))
+            self._queue.put((control, delta))
         return True
+
+    def _read_mode(self):
+        mode = load_config().get("knob_mode")
+        return mode if mode in ("both", "piano", "music") else "both"
 
     def _worker(self):
         while True:
-            target, delta = self._queue.get()
-            totals = {target: delta}
+            control, delta = self._queue.get()
+            pending = [(control, delta)]
             while True:                    # coalesce a burst of detents
                 try:
-                    t2, d2 = self._queue.get_nowait()
+                    pending.append(self._queue.get_nowait())
                 except queue.Empty:
                     break
-                totals[t2] = totals.get(t2, 0) + d2
+            mode = self._read_mode()       # SWITCH applies from the next detent
+            totals = {}
+            for ctl, d in pending:
+                target = knob_target(ctl, mode)
+                if target:
+                    totals[target] = totals.get(target, 0) + d
             for tgt, total in totals.items():
                 if total:
                     self._apply(tgt, total)

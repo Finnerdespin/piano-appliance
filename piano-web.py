@@ -58,6 +58,7 @@ DEFAULTS = {
     "chime": True,
     "sink_volume": 80,
     "display": "song",        # A49 OLED: "song" (now playing) or "off"
+    "knob_mode": "both",      # A49 knobs 1/2 steer: "both" | "piano" | "music"
 }
 
 os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
@@ -278,6 +279,12 @@ def api_config(body):
         cfg["display"] = str(body["display"])
         changed = True
 
+    if "knob_mode" in body:
+        if str(body["knob_mode"]) not in ("both", "piano", "music"):
+            raise ValueError('knob_mode must be "both", "piano" or "music"')
+        cfg["knob_mode"] = str(body["knob_mode"])
+        changed = True
+
     if "sink_volume" in body:
         vol = int(body["sink_volume"])
         if not 0 <= vol <= 100:
@@ -363,6 +370,51 @@ def api_upload(handler):
             remaining -= len(chunk)
     os.replace(dest + ".part", dest)
     return {"ok": True, "name": name, "path": dest, "size": length}
+
+
+def _schedule_restarts():
+    """Restart piano + pad services shortly after a reset (off-thread)."""
+    def _later():
+        time.sleep(1.0)
+        userctl("restart", SERVICE, timeout=90)
+        userctl("restart", "piano-pad.service", timeout=90)
+    threading.Thread(target=_later, daemon=True).start()
+
+
+def api_reset_defaults():
+    """Factory reset: piano config, key map, PINs and lights back to defaults.
+
+    The web panel itself needs no restart (it reads config and PIN files per
+    request); the piano and pad services are restarted so the defaults (and
+    the pad's locked state) take effect.
+    """
+    save_config(dict(DEFAULTS))
+    write_private(PAD_KEYMAP_PATH,
+                  json.dumps(PAD_DEFAULT_KEYMAP, indent=2, sort_keys=True) + "\n")
+    for path in (PAD_CODE_PATH, WEB_PIN_PATH):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+    sayo_lights.save({i: [255, 255, 255] for i in range(sayo_lights.LED_COUNT)})
+    _schedule_restarts()
+    return {"ok": True,
+            "reset": ["piano config", "key map", "pad PIN 2327",
+                      "panel PIN cleared", "lights all white"],
+            "web_pin_env": bool(os.environ.get(WEB_PIN_ENV, "").strip())}
+
+
+def api_knobs(body):
+    """SWITCH key on the numpad / panel: cycle what the A49 knobs steer."""
+    body = body or {}
+    if str(body.get("action", "")) != "switch":
+        raise ValueError('action must be "switch"')
+    cfg = load_config()
+    order = ["both", "piano", "music"]
+    current = cfg.get("knob_mode") if cfg.get("knob_mode") in order else "both"
+    cfg["knob_mode"] = order[(order.index(current) + 1) % len(order)]
+    save_config(cfg)
+    return {"ok": True, "knob_mode": cfg["knob_mode"]}
 
 
 def api_music_state():
@@ -690,6 +742,7 @@ def api_health():
         "pad_connected": node is not None,
         "pad_node": node,
         "pad_locked": (load_pad_status() or {}).get("locked"),
+        "knob_mode": cfg.get("knob_mode", "both"),
         "pad_code_custom": os.path.exists(PAD_CODE_PATH),
         "web_pin_set": web_pin_set(),
         "lights_saved": bool(sayo_lights.load_saved()),
@@ -851,6 +904,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(api_pad_lights_set(self._body()))
             elif self.path == "/api/web-pin":
                 self._json(api_web_pin(self._body()))
+            elif self.path == "/api/knobs":
+                self._json(api_knobs(self._body()))
+            elif self.path == "/api/reset":
+                self._json(api_reset_defaults())
             else:
                 self._json({"error": "not found"}, 404)
         except ValueError as exc:
@@ -1109,6 +1166,15 @@ PAGE = r"""<!doctype html>
       </select>
       <span class="hint" style="margin:0">Shows the song, progress, and brief volume/lock overlays on the keyboard screen.</span>
     </div>
+    <div class="row" style="margin-top:12px">
+      <label class="hint" style="margin:0">A49 knobs 1–2 steer</label>
+      <select id="knob-mode" onchange="saveKnobMode()">
+        <option value="both">Both (1=piano, 2=music)</option>
+        <option value="piano">Piano volume (both knobs)</option>
+        <option value="music">Music volume (both knobs)</option>
+      </select>
+      <span class="hint" style="margin:0">The numpad SWITCH key (top row, 3rd) cycles this too.</span>
+    </div>
   </div>
 
   <div class="card" style="margin-top:16px">
@@ -1216,6 +1282,8 @@ async function refreshAll() {
     $('chime').checked = !!s.config.chime;
     const dm = $('display-mode');
     if (dm && document.activeElement !== dm) dm.value = s.config.display || 'song';
+    const km = $('knob-mode');
+    if (km && document.activeElement !== km) km.value = s.config.knob_mode || 'both';
     $('log').textContent = (s.log || []).join('\n');
     $('log').scrollTop = $('log').scrollHeight;
   } catch (e) { /* keep last state */ }
@@ -1532,6 +1600,13 @@ async function saveDisplay() {
   try {
     await api('/api/config', {display: $('display-mode').value});
     toast($('display-mode').value === 'off' ? 'A49 display off' : 'A49 display: now playing');
+  } catch (e) { toast(e.message, true); refreshAll(); }
+}
+
+async function saveKnobMode() {
+  try {
+    await api('/api/config', {knob_mode: $('knob-mode').value});
+    toast('Knobs steer: ' + $('knob-mode').value);
   } catch (e) { toast(e.message, true); refreshAll(); }
 }
 

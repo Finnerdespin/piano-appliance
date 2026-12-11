@@ -182,12 +182,12 @@ Default bindings (`keymap.json`):
 
 | Key | Action | Key | Action |
 | --- | --- | --- | --- |
-| `s` | volume down | `i` | volume up |
-| `u` | test chord | `r` | panic (all notes off) |
+| `s` | piano volume +5% | `i` | piano volume −5% |
+| `u` | SWITCH knob mode | `r` | mute |
 | `>` | previous track | `/` | restart track |
 | `b` | music play/pause | `x` | next track |
-| `.` | start/stop piano | `Enter` | restart piano |
-| `+` | volume up | `NumLock` | mute |
+| `+` | start/stop piano | `"` | restart piano |
+| `'` | **RESET all settings + restart** | `.` `NumLock` `Enter` | — (unmapped) |
 
 Keys are debounced at 80 ms and the device is re-scanned every 5 s, so
 unplugging the pad is harmless.
@@ -265,6 +265,27 @@ they are ordinary keymap bindings, so they can be remapped in the panel:
 The digit keys are PIN-only: they feed the PIN buffer and nothing else, so a
 code containing 4, 5 or 6 never disturbs playback. (Earlier versions put
 transport on digits 4/5/6 with hold-4 for previous; that has moved to row 2.)
+
+### Knobs and SWITCH
+
+The A49's first two knobs (MIDI CC 14/15 on page 1, 22/23 on page 2) steer
+volume, separately: knob 1 = piano volume, knob 2 = music volume. The
+**SWITCH** key (position 3, `u`) cycles what the knobs steer —
+`both → piano → music → both` (startup default `both`); in `piano`/`music`
+mode *both* knobs steer that one volume. The mode is stored in
+`config.json` (`knob_mode`), can be set from the panel's System card, and is
+shown on the A49 display as a transient `KNOBS / PIANO|MUSIC|BOTH` overlay
+when SWITCH is pressed. Knob turns are applied relatively (delta per detent,
+no jump to the knob's resting position) by `piano.py`, which swallows only
+those four CCs — the mod wheel (CC 1) and everything else passes through.
+
+### Reset (position 20)
+
+Position 20 (`'`) is a factory reset: pressing it (unlocked) restores the
+piano config, key map, pad PIN (default `2327`), panel PIN (cleared) and
+saved lights (all white), then restarts the piano and pad services. There is
+no confirmation and no undo — it is a deliberate, logged action, so treat
+that key with respect.
 
 ### A49 display (now playing)
 

@@ -139,10 +139,22 @@ def load_code():
 
 
 # --------------------------------------------------------------------------- #
+def _web_pin():
+    try:
+        with open(os.path.expanduser("~/.config/piano/web-pin"),
+                  encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
 def api(path, payload=None, method=None):
     url = PIANO_URL.rstrip("/") + path
     data = None
     headers = {}
+    pin = _web_pin()
+    if pin:
+        headers["X-Piano-Pin"] = pin
     if payload is not None:
         data = json.dumps(payload).encode()
         headers["Content-Type"] = "application/json"
@@ -212,6 +224,8 @@ ACTION_HANDLERS = {
         target=send_notes, args=([60, 64, 67, 72],), daemon=True).start(),
         log("test chord")),
     "chime": None,       # filled in below
+    "knob_switch": None,  # filled in below
+    "reset_defaults": None,  # filled in below
     "music_play": lambda: (api("/api/music", {"action": "play"}),
                            log("music play/pause")),
     "music_start": lambda: (api("/api/music", {"action": "start"}),
@@ -233,6 +247,22 @@ def action_chime():
 
 
 ACTION_HANDLERS["chime"] = action_chime
+
+
+def action_knob_switch():
+    result = api("/api/knobs", {"action": "switch"})
+    log(f"knobs now steer: {result.get('knob_mode', '?')}")
+
+
+ACTION_HANDLERS["knob_switch"] = action_knob_switch
+
+
+def action_reset_defaults():
+    api("/api/reset", {})
+    log("RESET: all settings restored to defaults, services restarting")
+
+
+ACTION_HANDLERS["reset_defaults"] = action_reset_defaults
 
 LAST_VOLUME = os.path.join(CONFIG_DIR, "last_volume")
 

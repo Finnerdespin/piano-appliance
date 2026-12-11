@@ -61,25 +61,22 @@ MAPPABLE_KEYS = [p["key"] for p in POSITIONS if not p["fixed"]]
 
 DEFAULT_KEYMAP = {
     # row 1:  s  i  u  r
-    "KEY_S": "volume_down",
-    "KEY_I": "volume_up",
-    "KEY_U": "chord",
-    "KEY_R": "panic",
+    "KEY_S": "volume_up",
+    "KEY_I": "volume_down",
+    "KEY_U": "knob_switch",
+    "KEY_R": "mute",
     # row 2:  >  /  b  x   (music transport)
     "KEY_102ND": "music_prev",
     "KEY_KPSLASH": "music_start",
     "KEY_B": "music_play",
     "KEY_X": "music_next",
     # row 3 right column:  +
-    "KEY_KPPLUS": "volume_up",
+    "KEY_KPPLUS": "toggle",
     # row 4 right column:  "
-    "KEY_3": "chord",
+    "KEY_3": "restart",
     # row 5 right column:  '
-    "KEY_4": "panic",
-    # row 6:  0  .  NumLock  Enter
-    "KEY_COMMA": "toggle",
-    "KEY_NUMLOCK": "mute",
-    "KEY_KPENTER": "restart",
+    "KEY_4": "reset_defaults",
+    # row 6 (. NumLock Enter): unmapped ("-")
 }
 
 # Action id -> label shown in the panel.  The daemon implements each id in
@@ -95,6 +92,8 @@ ACTIONS = {
     "panic": "All notes off",
     "chord": "Play test chord",
     "chime": "Toggle ready chime",
+    "knob_switch": "Cycle knobs: both / piano / music volume",
+    "reset_defaults": "RESET all settings to defaults + restart",
     "music_play": "Music: play / pause",
     "music_start": "Music: restart track",
     "music_next": "Music: next track",
