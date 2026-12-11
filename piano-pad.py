@@ -51,17 +51,6 @@ DIGIT_KEYS = {
     "KEY_KP8": "8",
     "KEY_KP9": "9",
 }
-MUSIC_KEYS = {
-    "KEY_KP4": "start",
-    "KEY_KP5": "play",
-    "KEY_KP6": "next",
-}
-# Holding a music key runs a second action instead of the tap action.
-# Hold 4 to step back to the previous track; a short tap still restarts.
-HOLD_MUSIC = {
-    "KEY_KP4": "prev",
-}
-HOLD_SECONDS = 0.6
 
 HEADER = "/usr/include/linux/input-event-codes.h"
 EVENT = struct.Struct("llHHi")          # struct input_event, 64-bit
@@ -458,18 +447,6 @@ def daemon():
     last_action = {}
     last_scan = 0.0
     last_locked_log = 0.0
-    hold_since = {}             # key -> monotonic press time (hold candidates)
-
-    def send_music(key, action, label):
-        stamp = time.monotonic()
-        if stamp - last_action.get(key, 0) < 0.08:
-            return
-        last_action[key] = stamp
-        try:
-            api("/api/music", {"action": action})
-            log(label)
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            log(f"{key}: music {action} failed: {exc}")
 
     while True:
         now = time.monotonic()
@@ -534,16 +511,6 @@ def daemon():
             key = KEYS.get(code_num, f"CODE_{code_num}")
 
             if value == 0:                  # key released
-                since = hold_since.pop(key, None)
-                if since is not None:
-                    if time.monotonic() - since >= HOLD_SECONDS:
-                        send_music(key + ":hold", HOLD_MUSIC[key],
-                                   f"music {HOLD_MUSIC[key]}")
-                    else:
-                        label = ("music play/pause"
-                                 if MUSIC_KEYS[key] == "play"
-                                 else f"music {MUSIC_KEYS[key]}")
-                        send_music(key, MUSIC_KEYS[key], label)
                 restore_led_on_release(key)
                 continue
 
@@ -551,10 +518,6 @@ def daemon():
                 seen.add(key)
                 if key in keymap:
                     log(f"key {key} -> {keymap[key]}")
-                elif key in MUSIC_KEYS:
-                    extra = (f" (hold: {HOLD_MUSIC[key]})"
-                             if key in HOLD_MUSIC else "")
-                    log(f"key {key} -> music {MUSIC_KEYS[key]}{extra}")
                 elif key in DIGIT_KEYS:
                     log(f"key {key} (digit)")
                 else:
@@ -562,23 +525,13 @@ def daemon():
 
             if key in DIGIT_KEYS:
                 entered = (entered + DIGIT_KEYS[key])[-len(code):]
-                toggled = False
                 if entered == code:
                     locked = not locked
                     entered = ""
-                    toggled = True
                     log("UNLOCKED" if not locked else "LOCKED")
                     write_pad_status(locked)
                     schedule_lights(locked,
                                     "unlocked" if not locked else "locked")
-                if (not toggled) and (not locked) and key in MUSIC_KEYS:
-                    if key in HOLD_MUSIC:
-                        hold_since[key] = time.monotonic()
-                    else:
-                        label = ("music play/pause"
-                                 if MUSIC_KEYS[key] == "play"
-                                 else f"music {MUSIC_KEYS[key]}")
-                        send_music(key, MUSIC_KEYS[key], label)
                 continue
 
             act = keymap.get(key)

@@ -1047,7 +1047,7 @@ PAGE = r"""<!doctype html>
 
   <div class="card" style="margin-top:16px">
     <h2>Numpad</h2>
-    <div class="hint" style="margin:0 0 12px">Pick an action for each key. Digit keys are fixed: they feed the PIN and control music (4 = restart, hold = previous; 5 = play/pause; 6 = next).</div>
+    <div class="hint" style="margin:0 0 12px">Pick an action for each key. Digit keys are fixed: they only feed the PIN. Music transport is on row 2: &gt; previous, / restart, b play/pause, x next.</div>
     <div class="pad-grid" id="pad-grid"></div>
     <div class="row" style="margin-top:12px">
       <button class="primary" onclick="savePad()">Save keys</button>

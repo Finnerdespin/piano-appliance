@@ -18,8 +18,8 @@ MIN_CODE_LEN = 4
 MAX_CODE_LEN = 12
 
 # 4x6 layout, left to right, top to bottom.  Digit keys are "fixed": the
-# daemon consumes them for the PIN buffer and music transport, so the panel
-# cannot remap them.
+# daemon consumes them for the PIN buffer only, so the panel cannot remap
+# them.  Music transport lives on positions 5-8 (row 2).
 POSITIONS = [
     {"pos": 1, "key": "KEY_S", "label": "s", "fixed": False},
     {"pos": 2, "key": "KEY_I", "label": "i", "fixed": False},
@@ -37,11 +37,11 @@ POSITIONS = [
      "note": "PIN digit"},
     {"pos": 12, "key": "KEY_KPPLUS", "label": "+", "fixed": False},
     {"pos": 13, "key": "KEY_KP4", "label": "4", "fixed": True,
-     "note": "PIN · restart / hold prev"},
+     "note": "PIN digit"},
     {"pos": 14, "key": "KEY_KP5", "label": "5", "fixed": True,
-     "note": "PIN · play/pause"},
+     "note": "PIN digit"},
     {"pos": 15, "key": "KEY_KP6", "label": "6", "fixed": True,
-     "note": "PIN · next track"},
+     "note": "PIN digit"},
     {"pos": 16, "key": "KEY_3", "label": '"', "fixed": False},
     {"pos": 17, "key": "KEY_KP1", "label": "1", "fixed": True,
      "note": "PIN digit"},
@@ -65,11 +65,11 @@ DEFAULT_KEYMAP = {
     "KEY_I": "volume_up",
     "KEY_U": "chord",
     "KEY_R": "panic",
-    # row 2:  >  /  b  x
-    "KEY_102ND": "toggle",
-    "KEY_KPSLASH": "restart",
-    "KEY_B": "chime",
-    "KEY_X": "mute",
+    # row 2:  >  /  b  x   (music transport)
+    "KEY_102ND": "music_prev",
+    "KEY_KPSLASH": "music_start",
+    "KEY_B": "music_play",
+    "KEY_X": "music_next",
     # row 3 right column:  +
     "KEY_KPPLUS": "volume_up",
     # row 4 right column:  "

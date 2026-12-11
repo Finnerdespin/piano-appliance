@@ -184,8 +184,9 @@ Default bindings (`keymap.json`):
 | --- | --- | --- | --- |
 | `s` | volume down | `i` | volume up |
 | `u` | test chord | `r` | panic (all notes off) |
-| `b` | ready chime | `x` | mute |
-| `>` / `.` | start/stop piano | `/` / `Enter` | restart piano |
+| `>` | previous track | `/` | restart track |
+| `b` | music play/pause | `x` | next track |
+| `.` | start/stop piano | `Enter` | restart piano |
 | `+` | volume up | `NumLock` | mute |
 
 Keys are debounced at 80 ms and the device is re-scanned every 5 s, so
@@ -251,21 +252,19 @@ deliberately excluded, so keep the file somewhere safe anyway.
 
 ### Music transport
 
-When unlocked, digits **4**, **5** and **6** control the player:
+When unlocked, the four keys in row 2 (positions 5–8) control the player —
+they are ordinary keymap bindings, so they can be remapped in the panel:
 
-| Digit | Action |
-| --- | --- |
-| `4` (`KEY_KP4`) | tap: restart the current track from the beginning |
-| `4` held ≥ 0.6 s | go back to the previous track |
-| `5` (`KEY_KP5`) | play / pause |
-| `6` (`KEY_KP6`) | skip to the next track |
+| Position | Key | Action |
+| --- | --- | --- |
+| 5 | `>` (`KEY_102ND`) | previous track |
+| 6 | `/` (`KEY_KPSLASH`) | restart current track |
+| 7 | `b` (`KEY_B`) | play / pause |
+| 8 | `x` (`KEY_X`) | next track |
 
-Because these are digit keys they still feed the PIN buffer; that is what lets
-you type a code containing 4, 5 or 6 on the same keys.
-
-The tap/hold split is decided on key release: `piano-pad.py` remembers when 4
-went down and, if it is still down after `HOLD_SECONDS` (0.6 s), sends `prev`
-instead of `start`. Holding a key while the pad is locked does nothing.
+The digit keys are PIN-only: they feed the PIN buffer and nothing else, so a
+code containing 4, 5 or 6 never disturbs playback. (Earlier versions put
+transport on digits 4/5/6 with hold-4 for previous; that has moved to row 2.)
 
 ### A49 display (now playing)
 
