@@ -1,0 +1,277 @@
+"""Unit tests for the piano appliance modules.
+
+Run from the repo root:
+
+    python3 -m unittest discover -s tests -v
+
+No Pi hardware, FluidSynth, mido or ffplay is required: the player spawn is
+faked, USB mounting is stubbed out, and mido is stubbed if unavailable.
+"""
+
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import types
+import unittest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO)
+
+import music_player  # noqa: E402
+import pad_config  # noqa: E402
+import sayo_lights  # noqa: E402
+
+
+class FakeProc:
+    """Minimal ffplay stand-in: alive until terminate()/kill() is called."""
+
+    pid = 424242
+
+    def __init__(self):
+        self.dead = False
+
+    def poll(self):
+        return 1 if self.dead else None
+
+    def terminate(self):
+        self.dead = True
+
+    def kill(self):
+        self.dead = True
+
+    def wait(self, timeout=None):
+        self.dead = True
+        return 0
+
+
+def make_player(testcase):
+    """A MusicPlayer over a temp dir with 3 dummy tracks and a fake spawn."""
+    tmp = tempfile.TemporaryDirectory()
+    testcase.addCleanup(tmp.cleanup)
+    music_dir = os.path.join(tmp.name, "music")
+    os.makedirs(music_dir)
+    for name in ("alpha.mp3", "bravo.mp3", "charlie.mp3"):
+        with open(os.path.join(music_dir, name), "wb") as fh:
+            fh.write(b"not real audio")
+    old_dir, old_roots = music_player.MUSIC_DIR, music_player.SCAN_ROOTS
+    music_player.MUSIC_DIR = music_dir
+    music_player.SCAN_ROOTS = ()
+    testcase.addCleanup(setattr, music_player, "MUSIC_DIR", old_dir)
+    testcase.addCleanup(setattr, music_player, "SCAN_ROOTS", old_roots)
+    music_player.MusicPlayer._mount_removable_best_effort = lambda self: None
+    player = music_player.MusicPlayer()
+
+    def fake_spawn(path, start_sec=0):
+        player._proc = FakeProc()
+        player._paused = False
+
+    player._spawn_locked = fake_spawn
+    testcase.addCleanup(player.handle, "stop")
+    return player, music_dir
+
+
+class MusicPlayerTests(unittest.TestCase):
+    def test_snapshot_defaults(self):
+        player, _ = make_player(self)
+        snap = player.snapshot()
+        self.assertEqual(len(snap["tracks"]), 3)
+        self.assertFalse(snap["shuffle"])
+        self.assertEqual(snap["repeat"], "off")
+        self.assertEqual(snap["current"], -1)
+        self.assertEqual(snap["up_next_name"], "alpha.mp3")  # would start here
+
+    def test_up_next_sequential_and_repeat_all(self):
+        player, _ = make_player(self)
+        first = player.snapshot()["tracks"][0]
+        snap = player.handle("select", first["id"])
+        self.assertEqual(snap["up_next_name"], "bravo.mp3")
+        last = player.snapshot()["tracks"][-1]
+        snap = player.handle("select", last["id"])
+        self.assertIsNone(snap["up_next_name"])
+        snap = player.handle("repeat", value="all")
+        self.assertEqual(snap["repeat"], "all")
+        self.assertEqual(snap["up_next_name"], "alpha.mp3")
+
+    def test_repeat_one_up_next_is_current(self):
+        player, _ = make_player(self)
+        first = player.snapshot()["tracks"][0]
+        player.handle("select", first["id"])
+        snap = player.handle("repeat", value="one")
+        self.assertEqual(snap["up_next_index"], snap["current"])
+        self.assertEqual(snap["up_next_name"], "alpha.mp3")
+
+    def test_repeat_validation_and_cycle(self):
+        player, _ = make_player(self)
+        with self.assertRaises(ValueError):
+            player.handle("repeat", value="sometimes")
+        self.assertEqual(player.handle("repeat")["repeat"], "all")
+        self.assertEqual(player.handle("repeat")["repeat"], "one")
+        self.assertEqual(player.handle("repeat")["repeat"], "off")
+
+    def test_shuffle_toggle_and_next(self):
+        player, _ = make_player(self)
+        first = player.snapshot()["tracks"][0]
+        player.handle("select", first["id"])
+        snap = player.handle("shuffle", value=True)
+        self.assertTrue(snap["shuffle"])
+        self.assertEqual(snap["up_next_name"], "a random track")
+        snap = player.handle("next")
+        self.assertTrue(snap["playing"])
+        self.assertNotEqual(snap["current"], 0)   # never stays on current
+        snap = player.handle("shuffle")           # toggle off
+        self.assertFalse(snap["shuffle"])
+
+    def test_select_unknown_track_raises(self):
+        player, _ = make_player(self)
+        with self.assertRaises(ValueError):
+            player.handle("select", 9999)
+
+    def test_delete_removes_file_and_rescans(self):
+        player, music_dir = make_player(self)
+        track = player.snapshot()["tracks"][0]
+        snap = player.handle("delete", track["id"])
+        self.assertEqual(len(snap["tracks"]), 2)
+        self.assertFalse(os.path.exists(os.path.join(music_dir, track["name"])))
+
+
+class SayoLightsTests(unittest.TestCase):
+    def test_frame_checksum_and_layout(self):
+        payload = bytes(range(11))
+        frame = sayo_lights._frame(16, payload, 1, 3)
+        self.assertEqual(len(frame), 64)
+        self.assertEqual(frame[0], 0x02)
+        self.assertEqual(frame[1], 16)
+        self.assertEqual(frame[2], 13)            # payload + 2
+        self.assertEqual(frame[3], 1)             # write
+        self.assertEqual(frame[4], 3)
+        self.assertEqual(frame[16], sum(frame[:16]) & 0xFF)
+
+    def test_read_frame_layout(self):
+        frame = sayo_lights._frame(16, b"", 0, 5)
+        self.assertEqual(frame[2], 2)
+        self.assertEqual(frame[5], sum(frame[:5]) & 0xFF)
+
+    def test_clamp_rgb(self):
+        self.assertEqual(sayo_lights.clamp_rgb([300, -1, 12]), [255, 0, 12])
+        with self.assertRaises(ValueError):
+            sayo_lights.clamp_rgb([1, 2])
+
+    def test_locked_colour_constant(self):
+        r, g, b = sayo_lights.LOCKED_RGB
+        self.assertGreater(r, 0)
+        self.assertEqual((g, b), (0, 0))
+
+
+class PadConfigTests(unittest.TestCase):
+    def test_layout_counts(self):
+        self.assertEqual(len(pad_config.POSITIONS), 24)
+        self.assertEqual(len(pad_config.MAPPABLE_KEYS), 14)
+        fixed = {p["pos"] for p in pad_config.POSITIONS if p["fixed"]}
+        self.assertEqual(fixed, {9, 10, 11, 13, 14, 15, 17, 18, 19, 21})
+
+    def test_seed_keymap_matches_defaults(self):
+        with open(os.path.join(REPO, "keymap.json")) as fh:
+            seed = json.load(fh)
+        self.assertEqual(seed, pad_config.DEFAULT_KEYMAP)
+
+    def test_every_default_action_exists(self):
+        for action in pad_config.DEFAULT_KEYMAP.values():
+            self.assertIn(action, pad_config.ACTIONS)
+
+
+def load_web_module():
+    """Load piano-web.py (hyphenated) with temp dirs and a stubbed mido."""
+    try:
+        import mido  # noqa: F401
+    except ImportError:
+        stub = types.ModuleType("mido")
+        stub.get_input_names = lambda: []
+        stub.get_output_names = lambda: []
+        stub.Message = lambda *a, **k: types.SimpleNamespace()
+        sys.modules["mido"] = stub
+    spec = importlib.util.spec_from_file_location(
+        "piano_web", os.path.join(REPO, "piano-web.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class WebPinTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.web = load_web_module()
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.web.WEB_PIN_PATH = os.path.join(self._tmp.name, "web-pin")
+        self._old_env = os.environ.pop("PIANO_WEB_PIN", None)
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self):
+        os.environ.pop("PIANO_WEB_PIN", None)
+        if self._old_env is not None:
+            os.environ["PIANO_WEB_PIN"] = self._old_env
+
+    @staticmethod
+    def _handler(headers):
+        return types.SimpleNamespace(headers=headers)
+
+    def test_open_when_no_pin_set(self):
+        self.assertFalse(self.web.web_pin_set())
+        self.assertTrue(self.web.request_pin_ok(self._handler({})))
+
+    def test_env_pin_required_and_header_accepted(self):
+        os.environ["PIANO_WEB_PIN"] = "4321"
+        h = self.web.request_pin_ok
+        self.assertFalse(h(self._handler({})))
+        self.assertFalse(h(self._handler({"X-Piano-Pin": "0000"})))
+        self.assertTrue(h(self._handler({"X-Piano-Pin": "4321"})))
+
+    def test_basic_auth_password_accepted(self):
+        import base64
+        os.environ["PIANO_WEB_PIN"] = "4321"
+        token = base64.b64encode(b"piano:4321").decode()
+        handler = self._handler({"Authorization": "Basic " + token})
+        self.assertTrue(self.web.request_pin_ok(handler))
+
+    def test_file_pin_set_and_reset(self):
+        result = self.web.api_web_pin({"pin": "1234"})
+        self.assertTrue(result["web_pin"]["set"])
+        self.assertEqual(self.web.web_pin_expected(), "1234")
+        self.web.api_web_pin({"reset": True})
+        self.assertFalse(self.web.web_pin_set())
+
+    def test_short_pin_rejected(self):
+        with self.assertRaises(ValueError):
+            self.web.api_web_pin({"pin": "12"})
+
+    def test_env_pin_cannot_be_reset_via_file(self):
+        os.environ["PIANO_WEB_PIN"] = "4321"
+        with self.assertRaises(ValueError):
+            self.web.api_web_pin({"reset": True})
+
+
+class BackupTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.web = load_web_module()
+
+    def test_backup_zip_contents_exclude_pins(self):
+        import io
+        import zipfile
+        data = self.web.build_backup_zip()
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            names = zf.namelist()
+            self.assertIn("piano-config.json", names)
+            self.assertIn("piano-pad/keymap.json", names)
+            self.assertIn("tracklist.tsv", names)
+            for name in names:
+                self.assertNotIn("web-pin", name)
+                self.assertNotIn("code", name)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -6,6 +6,7 @@ the running FluidSynth. USB media are discovered best-effort via lsblk/udisksctl
 """
 
 import os
+import random
 import re
 import signal
 import subprocess
@@ -46,6 +47,9 @@ class MusicPlayer:
         self._proc = None
         self._paused = False
         self._next_id = 1
+        self._shuffle = False
+        self._repeat = "off"          # "off" | "all" | "one"
+        self._history = []            # previous indices (shuffle "prev")
         os.makedirs(MUSIC_DIR, exist_ok=True)
         self._scan_locked()
         t = threading.Thread(target=self._watch_loop, daemon=True)
@@ -63,7 +67,7 @@ class MusicPlayer:
         with self._lock:
             return self._snapshot_locked()
 
-    def handle(self, action, track_id=None):
+    def handle(self, action, track_id=None, value=None):
         with self._lock:
             if action == "play":
                 self._toggle_play_locked()
@@ -81,9 +85,23 @@ class MusicPlayer:
                 self._select_locked(track_id)
             elif action == "delete":
                 self._delete_locked(track_id)
+            elif action == "shuffle":
+                self._shuffle = bool(value) if value is not None else not self._shuffle
+            elif action == "repeat":
+                self._set_repeat_locked(value)
             else:
                 raise ValueError("unsupported action")
             return self._snapshot_locked()
+
+    def _set_repeat_locked(self, value):
+        mode = str(value or "").strip().lower()
+        if mode in ("off", "all", "one"):
+            self._repeat = mode
+        elif mode == "":
+            cycle = {"off": "all", "all": "one", "one": "off"}
+            self._repeat = cycle.get(self._repeat, "off")
+        else:
+            raise ValueError("repeat must be off, all or one")
 
     def track(self, track_id):
         """Return a copy of one track (for downloads), or None."""
@@ -162,6 +180,7 @@ class MusicPlayer:
         proc_alive = self._proc is not None and self._proc.poll() is None
         playing = proc_alive and not self._paused
         paused = proc_alive and self._paused
+        up_index, up_name = self._peek_next_locked()
         return {
             "tracks": list(self._tracks),
             "current": self._index if cur else -1,
@@ -169,7 +188,46 @@ class MusicPlayer:
             "paused": paused,
             "source": cur["source"] if cur else None,
             "name": cur["name"] if cur else None,
+            "shuffle": self._shuffle,
+            "repeat": self._repeat,
+            "up_next_index": up_index,
+            "up_next_name": up_name,
         }
+
+    def _peek_next_locked(self):
+        """(index, name) the auto-advance would play next, or (None, label)."""
+        if not self._tracks:
+            return None, None
+        if self._repeat == "one" and self._current_locked() is not None:
+            cur = self._current_locked()
+            return self._index, cur["name"]
+        if self._shuffle:
+            return None, "a random track"
+        nxt = self._index + 1
+        if 0 <= nxt < len(self._tracks):
+            return nxt, self._tracks[nxt]["name"]
+        if self._repeat == "all":
+            return 0, self._tracks[0]["name"]
+        return None, None
+
+    def _advance_index_locked(self):
+        """Index for auto-advance on natural track end, or None to stop."""
+        if not self._tracks:
+            return None
+        if self._repeat == "one" and self._current_locked() is not None:
+            return self._index
+        if self._shuffle:
+            return self._random_next_locked()
+        nxt = self._index + 1
+        if nxt >= len(self._tracks):
+            return 0 if self._repeat == "all" else None
+        return nxt
+
+    def _random_next_locked(self):
+        if len(self._tracks) <= 1:
+            return 0 if self._tracks else None
+        choices = [i for i in range(len(self._tracks)) if i != self._index]
+        return random.choice(choices)
 
     def _current_locked(self):
         if 0 <= self._index < len(self._tracks):
@@ -295,17 +353,24 @@ class MusicPlayer:
             raise RuntimeError("no tracks available")
         if self._index < 0:
             self._index = 0 if delta >= 0 else len(self._tracks) - 1
+        elif delta > 0 and self._shuffle:
+            self._history.append(self._index)
+            self._index = self._random_next_locked()
+        elif delta < 0 and self._shuffle and self._history:
+            self._index = self._history.pop()
         else:
             new = self._index + delta
             if new < 0 or new >= len(self._tracks):
-                # clamp at ends; stop at end as per spec
-                self._stop_locked()
-                if new < 0:
+                # clamp at ends; stop at end as per spec (repeat-all wraps on
+                # manual next too, unless the user picked a sequential stop)
+                if delta > 0 and self._repeat == "all":
                     self._index = 0
                 else:
-                    self._index = len(self._tracks) - 1
-                return
-            self._index = new
+                    self._stop_locked()
+                    self._index = 0 if new < 0 else len(self._tracks) - 1
+                    return
+            else:
+                self._index = new
         self._start_current_locked(restart=True)
 
     # ------------------------------------------------------------------ #
@@ -464,15 +529,16 @@ class MusicPlayer:
             # (we hold lock, and actions also take lock). So this is a natural end.
             self._proc = None
             self._paused = False
-            # advance to next track; stop at end of list
+            # advance per shuffle/repeat; stop at end of list (repeat off)
             if not self._tracks:
                 self._index = -1
                 return
-            next_index = self._index + 1
-            if next_index >= len(self._tracks):
-                # end of list: stop
+            next_index = self._advance_index_locked()
+            if next_index is None:
                 self._index = len(self._tracks) - 1
                 return
+            if self._shuffle and next_index != self._index:
+                self._history.append(self._index)
             self._index = next_index
             cur = self._current_locked()
             if cur and os.path.isfile(cur["path"]):

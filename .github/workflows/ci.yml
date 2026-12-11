@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install mido (used by piano-web.py; tests stub it if absent)
+        run: pip install mido
+      - name: Compile everything
+        run: python3 -m py_compile piano.py piano-web.py piano-pad.py music_player.py pad_config.py sayo_lights.py
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v

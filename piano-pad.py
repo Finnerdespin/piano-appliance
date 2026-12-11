@@ -380,12 +380,32 @@ def daemon():
     locked = True
     entered = ""
     log(f"startup: {len(keymap)} keys mapped, target {PIANO_URL}, LOCKED")
-    try:
-        restored = sayo_lights.apply_saved()
-        if restored:
-            log(f"lights: restored saved colours on {restored} keys")
-    except (OSError, RuntimeError) as exc:
-        log(f"lights: not restored ({exc})")
+
+    # Lighting follows the lock state and is re-applied whenever the pad
+    # (re)attaches: locked = dim red on all keys, unlocked = saved colours.
+    # Runs on a thread so HID transactions never block key handling; the
+    # generation counter drops stale requests when states flip quickly.
+    lights_gen = [0]
+
+    def schedule_lights(is_locked, reason):
+        lights_gen[0] += 1
+        gen = lights_gen[0]
+
+        def work():
+            if gen != lights_gen[0]:
+                return
+            try:
+                n = sayo_lights.apply_for_lock_state(is_locked)
+            except (OSError, RuntimeError) as exc:
+                log(f"lights: {reason} failed ({exc})")
+                return
+            if n:
+                state = "locked scheme" if is_locked else "saved colours"
+                log(f"lights: {reason}: applied {state} on {n} keys")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    schedule_lights(True, "locked at startup")
     fds = {}
     seen = set()
     last_action = {}
@@ -420,6 +440,7 @@ def daemon():
                     fds[path] = fd
                     log(f"attached {path} ({name})"
                         + (" grabbed" if GRAB else ""))
+                    schedule_lights(locked, f"re-applied on attach of {path}")
                 except OSError as exc:
                     log(f"cannot open {path}: {exc}")
             for path in list(fds):
@@ -499,6 +520,8 @@ def daemon():
                     entered = ""
                     toggled = True
                     log("UNLOCKED" if not locked else "LOCKED")
+                    schedule_lights(locked,
+                                    "unlocked" if not locked else "locked")
                 if (not toggled) and (not locked) and key in MUSIC_KEYS:
                     if key in HOLD_MUSIC:
                         hold_since[key] = time.monotonic()

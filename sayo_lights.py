@@ -224,3 +224,25 @@ def apply_saved():
         return apply(saved)
     except (OSError, RuntimeError):
         return 0
+
+
+# Dim red shown on every key while the pad is locked, so the lock state is
+# visible at a glance.  Static on purpose: the breathing/blink record fields
+# (speed etc.) are not hardware-confirmed for this generation.
+LOCKED_RGB = [72, 0, 0]
+
+
+def apply_for_lock_state(locked):
+    """Apply the lighting for a lock state.
+
+    Locked: every key dim red.  Unlocked: the saved colours (0 if none saved,
+    leaving whatever the pad currently shows).  Raises RuntimeError/OSError
+    when the pad cannot be reached; callers that must not fail should use
+    apply_saved() instead.
+    """
+    if locked:
+        return apply({i: list(LOCKED_RGB) for i in range(LED_COUNT)})
+    saved = load_saved()
+    if not saved:
+        return 0
+    return apply(saved)

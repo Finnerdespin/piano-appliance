@@ -5,13 +5,18 @@ Standard library only.  Talks to the piano user service, PipeWire and
 FluidSynth through the regular CLI tools, and edits ~/.config/piano/config.json.
 """
 
+import base64
+import hmac
+import io
 import json
 import mimetypes
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
@@ -32,6 +37,9 @@ from pad_config import (
 
 CONFIG_DIR = os.path.expanduser("~/.config/piano")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+WEB_PIN_PATH = os.path.join(CONFIG_DIR, "web-pin")
+WEB_PIN_ENV = "PIANO_WEB_PIN"
+_STARTED = time.time()
 UPLOAD_DIR = os.path.expanduser("~/.local/share/sounds/sf3")
 SOUNDFONT_DIRS = (
     "/usr/share/sounds/sf3",
@@ -358,10 +366,14 @@ def api_music(body):
     action = str(body.get("action", ""))
     if action in ("select", "delete"):
         return _player.handle(action, body.get("id"))
+    if action in ("shuffle", "repeat"):
+        return _player.handle(action, value=body.get("value"))
     return _player.handle(action)
 
 
 def api_music_download(handler):
+    if not require_pin(handler):
+        return
     try:
         track_id = int(parse_qs(urlparse(handler.path).query).get("id", [""])[0])
     except ValueError:
@@ -439,6 +451,8 @@ def api_pad():
         "actions": [{"id": k, "label": v} for k, v in PAD_ACTIONS.items()],
         "code": {"custom": os.path.exists(PAD_CODE_PATH)},
         "led_count": sayo_lights.LED_COUNT,
+        "web_pin": {"set": web_pin_set(),
+                    "env": bool(os.environ.get(WEB_PIN_ENV, "").strip())},
     }
 
 
@@ -492,6 +506,80 @@ def api_pad_code(body):
     return {"ok": True, "code": {"custom": os.path.exists(PAD_CODE_PATH)}}
 
 
+# --------------------------------------------------------------------------- #
+# optional panel PIN (protects state-changing requests and downloads)
+# --------------------------------------------------------------------------- #
+def web_pin_expected():
+    env = os.environ.get(WEB_PIN_ENV, "").strip()
+    if env:
+        return env
+    try:
+        with open(WEB_PIN_PATH, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def web_pin_set():
+    return bool(web_pin_expected())
+
+
+def pin_matches(candidate):
+    expected = web_pin_expected()
+    if not expected:
+        return True
+    return bool(candidate) and hmac.compare_digest(str(candidate), expected)
+
+
+def request_pin_ok(handler):
+    """True when no PIN is configured or the request carries the right one.
+
+    Accepts the panel's X-Piano-Pin header or HTTP Basic password (curl).
+    """
+    if not web_pin_expected():
+        return True
+    headers = handler.headers
+    if pin_matches(headers.get("X-Piano-Pin", "")):
+        return True
+    auth = headers.get("Authorization", "")
+    if auth.startswith("Basic "):
+        try:
+            decoded = base64.b64decode(auth[6:]).decode("utf-8", "replace")
+        except Exception:            # noqa: BLE001 - malformed header
+            return False
+        return pin_matches(decoded.split(":", 1)[-1])
+    return False
+
+
+def require_pin(handler):
+    if request_pin_ok(handler):
+        return True
+    handler._json({"error": "panel PIN required", "pin_required": True}, 401)
+    return False
+
+
+def api_web_pin(body):
+    body = body or {}
+    if body.get("reset"):
+        if os.environ.get(WEB_PIN_ENV, "").strip():
+            raise ValueError(
+                "panel PIN comes from the PIANO_WEB_PIN environment variable; "
+                "remove it there to disable the panel PIN")
+        try:
+            os.remove(WEB_PIN_PATH)
+        except FileNotFoundError:
+            pass
+    else:
+        pin = str(body.get("pin", "")).strip()
+        if not pin.isdigit() or not MIN_CODE_LEN <= len(pin) <= MAX_CODE_LEN:
+            raise ValueError(
+                f"panel PIN must be {MIN_CODE_LEN}-{MAX_CODE_LEN} digits")
+        write_private(WEB_PIN_PATH, pin + "\n", 0o600)
+    return {"ok": True,
+            "web_pin": {"set": web_pin_set(),
+                        "env": bool(os.environ.get(WEB_PIN_ENV, "").strip())}}
+
+
 def api_pad_lights():
     node = sayo_lights.find_node()
     out = {
@@ -539,6 +627,102 @@ def api_pad_lights_set(body):
     result = api_pad_lights()
     result["written"] = written
     return result
+
+
+# --------------------------------------------------------------------------- #
+# health summary and configuration backup
+# --------------------------------------------------------------------------- #
+def _service_state(unit, user=True):
+    cmd = ["systemctl"]
+    if user:
+        cmd.append("--user")
+    cmd += ["is-active", unit]
+    rc, out, _ = run(cmd, timeout=5)
+    state = out.strip()
+    return state if rc == 0 and state else (state or "unknown")
+
+
+def api_health():
+    cfg = load_config()
+    try:
+        disk = shutil.disk_usage(os.path.expanduser("~"))
+        disk_free_mb, disk_total_mb = disk.free // 1048576, disk.total // 1048576
+    except OSError:
+        disk_free_mb = disk_total_mb = None
+    temp_c = None
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp",
+                  encoding="utf-8") as fh:
+            temp_c = round(int(fh.read().strip()) / 1000.0, 1)
+    except (OSError, ValueError):
+        pass
+    snap = _player.snapshot()
+    node = sayo_lights.find_node()
+    return {
+        "piano_service": _service_state(SERVICE, user=True),
+        "pad_service": _service_state("piano-pad.service", user=True),
+        "web_service": _service_state("piano-web.service", user=False),
+        "soundfont": cfg.get("soundfont"),
+        "gain": cfg.get("gain"),
+        "sink_volume": cfg.get("sink_volume"),
+        "chime": cfg.get("chime"),
+        "pad_connected": node is not None,
+        "pad_node": node,
+        "pad_code_custom": os.path.exists(PAD_CODE_PATH),
+        "web_pin_set": web_pin_set(),
+        "lights_saved": bool(sayo_lights.load_saved()),
+        "music_tracks": len(snap["tracks"]),
+        "music_playing": snap["playing"],
+        "disk_free_mb": disk_free_mb,
+        "disk_total_mb": disk_total_mb,
+        "cpu_temp_c": temp_c,
+        "uptime_s": int(time.time() - _STARTED),
+    }
+
+
+def build_backup_zip():
+    """Configuration backup (ZIP bytes).  PINs are deliberately excluded."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("piano-config.json",
+                    json.dumps(load_config(), indent=2) + "\n")
+        zf.writestr("piano-pad/keymap.json",
+                    json.dumps(load_pad_keymap(), indent=2, sort_keys=True) + "\n")
+        saved = sayo_lights.load_saved()
+        if saved:
+            zf.writestr("piano-pad/lights.json",
+                        json.dumps({"leds": {str(k): v for k, v in
+                                             sorted(saved.items())}},
+                                   indent=2) + "\n")
+        try:
+            zf.writestr("health.json",
+                        json.dumps(api_health(), indent=2) + "\n")
+        except Exception:            # noqa: BLE001 - backup must not fail on health
+            pass
+        lines = ["name\tsource\tpath"]
+        for t in _player.snapshot()["tracks"]:
+            lines.append(f'{t["name"]}\t{t["source"]}\t{t["path"]}')
+        zf.writestr("tracklist.tsv", "\n".join(lines) + "\n")
+        zf.writestr(
+            "README.txt",
+            "Piano appliance configuration backup.\n"
+            "Contains: piano config, numpad key map, saved lights, track list.\n"
+            "Deliberately NOT included: the numpad PIN code and the panel PIN.\n")
+    return buf.getvalue()
+
+
+def api_backup(handler):
+    data = build_backup_zip()
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/zip")
+    handler.send_header("Content-Length", str(len(data)))
+    handler.send_header("Content-Disposition",
+                        'attachment; filename="piano-backup.zip"')
+    handler.end_headers()
+    try:
+        handler.wfile.write(data)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
 
 
 # --------------------------------------------------------------------------- #
@@ -606,6 +790,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(api_pad_lights())
             except Exception as exc:        # noqa: BLE001
                 self._json({"error": str(exc)}, 500)
+        elif self.path == "/api/health":
+            try:
+                self._json(api_health())
+            except Exception as exc:        # noqa: BLE001
+                self._json({"error": str(exc)}, 500)
+        elif self.path.startswith("/api/backup"):
+            if require_pin(self):
+                api_backup(self)
         elif self.path == "/favicon.ico":
             self.send_response(204)
             self.end_headers()
@@ -613,6 +805,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not found"}, 404)
 
     def do_POST(self):
+        if not require_pin(self):
+            return
         try:
             if self.path == "/api/service":
                 body = self._body()
@@ -633,6 +827,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(api_pad_code(self._body()))
             elif self.path == "/api/pad/lights":
                 self._json(api_pad_lights_set(self._body()))
+            elif self.path == "/api/web-pin":
+                self._json(api_web_pin(self._body()))
             else:
                 self._json({"error": "not found"}, 404)
         except ValueError as exc:
@@ -802,6 +998,8 @@ PAGE = r"""<!doctype html>
       <button class="primary" id="music-play" onclick="musicAction('play')">Play</button>
       <button onclick="musicAction('next')">Next</button>
       <button class="danger" onclick="musicAction('stop')">Stop</button>
+      <button id="music-shuffle" onclick="toggleShuffle()">Shuffle</button>
+      <button id="music-repeat" onclick="cycleRepeat()">Repeat: off</button>
       <button onclick="musicAction('scan')" style="margin-left:auto">Rescan</button>
     </div>
     <div class="row" style="margin-bottom:12px">
@@ -809,6 +1007,9 @@ PAGE = r"""<!doctype html>
       <input type="file" id="music-file" accept=".mp3,.flac,.wav,.ogg,.oga,.opus,.m4a,.aac,.wma,audio/*" multiple onchange="uploadMusic(this)">
       <span class="hint" id="music-up" style="margin:0"></span>
     </div>
+    <input type="text" id="music-search" placeholder="Search tracks…" style="width:100%; margin-bottom:10px"
+           oninput="if (musicState) renderMusic(musicState)">
+    <div class="hint" id="music-upnext" style="margin:0 0 8px"></div>
     <div class="sf" id="music-list" style="max-height:220px"></div>
     <div class="hint">Click a track to jump to it, download it or delete it. Playback mixes with the piano; USB media are scanned on Rescan.</div>
   </div>
@@ -839,7 +1040,7 @@ PAGE = r"""<!doctype html>
       <button onclick="restoreLights()">Re-apply saved</button>
       <button onclick="loadLights()">Refresh</button>
     </div>
-    <div class="hint">Colours under each key are sent to the pad's RAM only (no flash write). The last applied colours are saved and re-applied when the panel or the pad starts.</div>
+    <div class="hint">Colours under each key are sent to the pad's RAM only (no flash write). The pad daemon re-applies them on attach and on unlock; while locked, all keys show dim red.</div>
     <div style="border-top:1px solid var(--line); margin:16px 0"></div>
     <div style="font-size:13px; margin-bottom:8px">PIN code</div>
     <div class="pad-code-row">
@@ -849,6 +1050,26 @@ PAGE = r"""<!doctype html>
     </div>
     <div class="pad-state" id="pad-code-state"></div>
     <div class="hint">Changes are written to ~/.config/piano-pad/ and the pad service restarts locked. The code itself is never shown again.</div>
+    <div style="border-top:1px solid var(--line); margin:16px 0"></div>
+    <div style="font-size:13px; margin-bottom:8px">Panel PIN (optional)</div>
+    <div class="pad-code-row">
+      <input type="password" id="web-pin" inputmode="numeric" autocomplete="new-password" placeholder="panel PIN" maxlength="12">
+      <button class="primary" onclick="saveWebPin()">Save panel PIN</button>
+      <button onclick="resetWebPin()">Disable</button>
+      <button onclick="enterPin()">Enter PIN…</button>
+    </div>
+    <div class="pad-state" id="web-pin-state"></div>
+    <div class="hint">When set, changing anything (and downloading songs/backups) needs this PIN; viewing is still open. Stored in ~/.config/piano/web-pin.</div>
+  </div>
+
+  <div class="card" style="margin-top:16px">
+    <div class="flexline"><h2 style="margin:0">System</h2>
+      <span>
+        <button onclick="downloadBackup()">Download backup</button>
+        <button onclick="loadHealth()">Refresh</button>
+      </span>
+    </div>
+    <pre class="log" id="health" style="max-height:none">Loading…</pre>
   </div>
 
   <div class="card" style="margin-top:16px">
@@ -878,10 +1099,58 @@ async function api(path, body, raw) {
     opts.body = JSON.stringify(body);
   }
   if (raw) opts.body = body;
-  const r = await fetch(path, opts);
+  const r = await pinFetch(path, opts);
   const j = await r.json().catch(() => ({error: r.statusText}));
   if (!r.ok || j.error) throw new Error(j.error || r.statusText);
   return j;
+}
+
+// Fetch with the optional panel PIN: sends the stored PIN, and on a 401
+// asks once and retries.  The PIN lives in sessionStorage only.
+async function pinFetch(path, opts) {
+  opts = opts || {};
+  opts.headers = Object.assign({}, opts.headers);
+  const send = () => {
+    const pin = sessionStorage.getItem('pianoPin');
+    if (pin) opts.headers['X-Piano-Pin'] = pin;
+    return fetch(path, opts);
+  };
+  let r = await send();
+  if (r.status === 401) {
+    const pin = prompt('Enter the panel PIN:');
+    if (pin) {
+      sessionStorage.setItem('pianoPin', pin);
+      r = await send();
+    }
+  }
+  return r;
+}
+
+function enterPin() {
+  const pin = prompt('Enter the panel PIN:');
+  if (pin) {
+    sessionStorage.setItem('pianoPin', pin);
+    toast('Panel PIN stored for this tab');
+  }
+}
+
+async function downloadWithPin(url, filename) {
+  try {
+    const r = await pinFetch(url);
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({}));
+      throw new Error(j.error || r.statusText);
+    }
+    const blob = await r.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 4000);
+  } catch (e) { toast(e.message, true); }
 }
 
 function dot(el, cls) { el.className = 'dot ' + cls; }
@@ -1082,13 +1351,34 @@ function renderMusic(s) {
   } else {
     sp.style.display = 'none';
   }
+  const shBtn = $('music-shuffle'), rpBtn = $('music-repeat');
+  if (shBtn) {
+    shBtn.textContent = s.shuffle ? 'Shuffle on' : 'Shuffle';
+    shBtn.className = s.shuffle ? 'primary' : '';
+  }
+  if (rpBtn) {
+    const rep = s.repeat || 'off';
+    rpBtn.textContent = 'Repeat: ' + rep;
+    rpBtn.className = rep === 'off' ? '' : 'primary';
+  }
+  const upEl = $('music-upnext');
+  if (upEl) {
+    upEl.textContent = s.up_next_name ? 'Up next: ' + s.up_next_name : '';
+  }
 
   const tracks = (s && s.tracks) || [];
   if (!tracks.length) {
     $('music-list').innerHTML = '<div class="hint">No music files found. Upload audio or insert a USB stick and press Rescan.</div>';
     return;
   }
-  $('music-list').innerHTML = tracks.map((t, i) => {
+  const q = (($('music-search') || {}).value || '').trim().toLowerCase();
+  const shown = tracks.map((t, i) => ({t, i})).filter(({t}) =>
+    !q || t.name.toLowerCase().includes(q) || (t.source || '').includes(q));
+  if (q && !shown.length) {
+    $('music-list').innerHTML = '<div class="hint">No tracks match “' + esc(q) + '”.</div>';
+    return;
+  }
+  $('music-list').innerHTML = shown.map(({t, i}) => {
     const cur = s.current === i;
     const prefix = cur ? (playing ? '&#9654; ' : (paused ? '&#10074;&#10074; ' : '&bull; ')) : '';
     const open = openTrackId === t.id;
@@ -1126,12 +1416,9 @@ async function jumpToTrack(id) {
 }
 
 function downloadTrack(id) {
-  const a = document.createElement('a');
-  a.href = '/api/music/download?id=' + encodeURIComponent(id);
-  a.download = '';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
+  const t = trackById(id);
+  downloadWithPin('/api/music/download?id=' + encodeURIComponent(id),
+                  t ? t.name : 'track');
 }
 
 async function deleteTrack(id) {
@@ -1151,10 +1438,22 @@ async function loadMusic() {
   } catch (e) { /* keep last state */ }
 }
 
-async function musicAction(action) {
+async function musicAction(action, value) {
+  const body = {action};
+  if (value !== undefined) body.value = value;
   try {
-    renderMusic(await api('/api/music', {action}));
+    renderMusic(await api('/api/music', body));
   } catch (e) { toast(e.message, true); }
+}
+
+async function toggleShuffle() {
+  musicAction('shuffle', !(musicState && musicState.shuffle));
+}
+
+async function cycleRepeat() {
+  const cur = (musicState && musicState.repeat) || 'off';
+  const next = cur === 'off' ? 'all' : (cur === 'all' ? 'one' : 'off');
+  musicAction('repeat', next);
 }
 
 // ---- numpad: key map, PIN and lights ----
@@ -1210,6 +1509,10 @@ function renderPad() {
   paintLights();
   $('pad-code-state').textContent = padData.code && padData.code.custom
     ? 'custom code set' : 'default code (2327)';
+  const wp = padData.web_pin || {};
+  $('web-pin-state').textContent = wp.env
+    ? 'panel PIN set via PIANO_WEB_PIN environment variable'
+    : (wp.set ? 'panel PIN set' : 'no panel PIN (open on the LAN)');
 }
 
 async function loadPad() {
@@ -1277,6 +1580,57 @@ async function resetCode() {
   } catch (e) { toast(e.message, true); }
 }
 
+async function saveWebPin() {
+  const pin = $('web-pin').value.trim();
+  if (!/^\d{4,12}$/.test(pin)) {
+    toast('Panel PIN must be 4–12 digits', true);
+    return;
+  }
+  try {
+    const r = await api('/api/web-pin', {pin});
+    $('web-pin').value = '';
+    sessionStorage.setItem('pianoPin', pin);
+    padData.web_pin = r.web_pin;
+    $('web-pin-state').textContent = 'panel PIN set';
+    toast('Panel PIN saved · this tab is authorised');
+  } catch (e) { toast(e.message, true); }
+}
+
+async function resetWebPin() {
+  if (!confirm('Disable the panel PIN? Anyone on the LAN can then change settings.')) return;
+  try {
+    const r = await api('/api/web-pin', {reset: true});
+    sessionStorage.removeItem('pianoPin');
+    padData.web_pin = r.web_pin;
+    $('web-pin-state').textContent = 'no panel PIN (open on the LAN)';
+    toast('Panel PIN disabled');
+  } catch (e) { toast(e.message, true); }
+}
+
+async function loadHealth() {
+  try {
+    const h = await api('/api/health');
+    const lines = [
+      'piano service: ' + h.piano_service + '    pad service: ' + h.pad_service + '    web service: ' + h.web_service,
+      'numpad: ' + (h.pad_connected ? 'connected (' + h.pad_node + ')' : 'not connected')
+        + '    pad PIN: ' + (h.pad_code_custom ? 'custom' : 'default 2327')
+        + '    panel PIN: ' + (h.web_pin_set ? 'set' : 'not set'),
+      'lights saved: ' + (h.lights_saved ? 'yes' : 'no')
+        + '    tracks: ' + h.music_tracks + (h.music_playing ? ' (playing)' : ''),
+      'soundfont: ' + (h.soundfont || '?') + '    gain: ' + h.gain + '    volume: ' + h.sink_volume + '%',
+      'disk free: ' + (h.disk_free_mb == null ? '?' : h.disk_free_mb + ' MB')
+        + ' / ' + (h.disk_total_mb == null ? '?' : h.disk_total_mb + ' MB')
+        + '    CPU temp: ' + (h.cpu_temp_c == null ? '?' : h.cpu_temp_c + ' °C')
+        + '    panel uptime: ' + Math.floor((h.uptime_s || 0) / 60) + ' min',
+    ];
+    $('health').textContent = lines.join('\n');
+  } catch (e) { $('health').textContent = 'Health unavailable: ' + e.message; }
+}
+
+function downloadBackup() {
+  downloadWithPin('/api/backup', 'piano-backup.zip');
+}
+
 function scaledColour(hex) {
   const pct = Number($('pad-light-bright').value) || 100;
   return hexRgb(hex).map(v => Math.round(v * pct / 100));
@@ -1326,7 +1680,7 @@ async function uploadMusic(input) {
     const f = files[i];
     $('music-up').textContent = 'Uploading ' + (i + 1) + '/' + files.length + ': ' + f.name + '…';
     try {
-      const r = await fetch('/api/music/upload', {
+      const r = await pinFetch('/api/music/upload', {
         method: 'POST',
         headers: {'X-Filename': f.name, 'Content-Type': 'application/octet-stream'},
         body: f
@@ -1355,8 +1709,10 @@ refreshAll();
 loadSf();
 loadMusic();
 loadPad();
+loadHealth();
 setInterval(refreshAll, 4000);
 setInterval(loadMusic, 4000);
+setInterval(loadHealth, 15000);
 </script>
 </body>
 </html>
@@ -1365,10 +1721,10 @@ setInterval(loadMusic, 4000);
 
 def main():
     port = int(os.environ.get("PIANO_WEB_PORT", "80"))
-    try:
-        sayo_lights.apply_saved()
-    except (OSError, RuntimeError):
-        pass
+    # Lighting (incl. the locked scheme) is owned by piano-pad.py, which
+    # applies it at startup, on (re)attach and on every lock toggle.  The
+    # panel deliberately does not apply saved colours here, or it would race
+    # the daemon and could show "unlocked" colours while the pad is locked.
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     print(f"piano-web listening on 0.0.0.0:{port}", flush=True)
     server.serve_forever()

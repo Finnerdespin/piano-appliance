@@ -36,7 +36,8 @@ and the external `fluidsynth` / `ffmpeg` binaries.
 - **Music player** that mixes with the piano: 100+ tracks from the panel or a
   USB stick, play/pause/restart/skip.
 - **Physical remote** with 24 keys: volume, mute, chord, panic, chime, restart
-  and the current track — guarded by a PIN.
+  and the current track — guarded by a PIN. The pad shows its lock
+  state: dim red while locked, your colours while unlocked.
 - **Everything about the pad is editable from the panel:** per-key actions,
   the PIN code, and per-key RGB lighting.
 
@@ -70,6 +71,7 @@ Runtime state lives outside the repo:
 ~/.config/piano-pad/keymap.json    numpad bindings (edited from the panel)
 ~/.config/piano-pad/code           optional PIN override (default 2327)
 ~/.config/piano-pad/lights.json    last applied numpad colours, re-applied at boot
+~/.config/piano/web-pin            optional panel PIN (protects changes/downloads)
 ~/.local/share/piano/music/        uploaded music
 ~/.local/state/piano-fluidsynth.log
 ```
@@ -98,8 +100,9 @@ stock `fluidsynth.service`, and `loginctl enable-linger`.
 
 ## The web panel
 
-`piano-web.py` is a single-file `ThreadingHTTPServer`, LAN-only and
-unauthenticated by design.
+`piano-web.py` is a single-file `ThreadingHTTPServer`, LAN-only. Viewing is
+open, but an optional **panel PIN** (see below) can protect every change,
+upload and download.
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -111,9 +114,12 @@ unauthenticated by design.
 | `POST /api/midi` | Note on/off, CC, program, pitch bend, all-notes-off. |
 | `POST /api/upload` | Soundfont upload (raw body + `X-Filename`). |
 | `GET /api/music` | Music library + playback snapshot. |
-| `POST /api/music` | `{"action": "play" \| "start" \| "next" \| "prev" \| "stop" \| "scan"}`, or `{"action": "select" \| "delete", "id": N}` |
+| `POST /api/music` | `{"action": "play" \| "start" \| "next" \| "prev" \| "stop" \| "scan"}`, `{"action": "select" \| "delete", "id": N}`, or `{"action": "shuffle", "value": true/false}` / `{"action": "repeat", "value": "off\|all\|one"}` |
 | `GET /api/music/download?id=N` | Download a library track as the original file. |
 | `POST /api/music/upload` | Audio upload (raw body + `X-Filename`, max 200 MB). |
+| `GET /api/health` | Service states, pad connection, disk/CPU temp, track count, uptime. |
+| `GET /api/backup` | Configuration backup ZIP (config, keymap, lights, track list — PINs excluded). |
+| `POST /api/web-pin` | `{"pin": "1234"}` to set the optional panel PIN, or `{"reset": true}` to disable it. |
 | `GET /api/pad` | Numpad positions, action list, current key map, whether a custom PIN is set. |
 | `POST /api/pad/keymap` | `{"keymap": {...}}` to save bindings, or `{"reset": true}` for defaults. Restarts the pad daemon. |
 | `POST /api/pad/code` | `{"code": "1234"}` (4–12 digits) to set the PIN, or `{"reset": true}` for `2327`. Restarts the pad daemon. |
@@ -138,6 +144,12 @@ Supported extensions: `.mp3 .flac .wav .ogg .oga .opus .m4a .aac .wma`.
 Pause/resume is done with `SIGSTOP`/`SIGCONT` on the `ffplay` process; when a
 track ends naturally the player advances to the next one and keeps going,
 stopping at the end of the list.
+
+The Music card has a **search box** (filters by name/source as you type),
+**Shuffle** and **Repeat** (off/all/one) toggles, and an *Up next* line. With
+shuffle on, Next picks a random other track and Prev walks back through the
+history of tracks you came from; repeat-all wraps at the end of the list and
+repeat-one replays the current track.
 
 Click a track in the panel to expand three actions:
 
@@ -210,8 +222,30 @@ files:
   RAM over the vendor HID interface (`0xFF00` page, report `0x02`, cmd `16` —
   read-modify-write per LED, forcing a static fixed colour). Nothing is written
   to flash: unplug the pad and the stored lighting returns. The last applied
-  colours are kept in `~/.config/piano-pad/lights.json` and re-applied when
-  either the panel or the pad daemon starts, and with *Re-apply saved* any time.
+  colours are kept in `~/.config/piano-pad/lights.json`; the pad daemon owns
+  the live state — it applies the locked scheme at startup, re-applies the
+  current scheme whenever the pad (re)attaches, shows **dim red on all keys
+  while locked**, and restores your colours on unlock. *Re-apply saved* in the
+  panel also works any time while unlocked.
+- **Panel PIN (optional)** — set a 4–12 digit PIN in the Numpad card and every
+  state-changing request (service/config/MIDI/uploads/music actions/key map/
+  pad PIN/lights) plus song and backup downloads require it (`X-Piano-Pin`
+  header; the panel asks once and remembers it for the tab in
+  `sessionStorage`). Stored in `~/.config/piano/web-pin` (mode `0600`), or set
+  via the `PIANO_WEB_PIN` environment variable, which takes precedence and
+  cannot be disabled from the panel. GET views stay open either way. Anyone
+  who can reach the Pi before you set the first PIN can set one themselves —
+  set it promptly after installing.
+
+### System health and backup
+
+The **System** card shows service states, pad connection, pad/panel PIN
+status, saved-lights state, track count, soundfont/gain/volume, free disk, CPU
+temperature and panel uptime (`GET /api/health`).
+
+*Download backup* fetches `piano-backup.zip` with the piano config, key map,
+saved lights, health snapshot and the track list — both PIN codes are
+deliberately excluded, so keep the file somewhere safe anyway.
 
 ### Music transport
 
@@ -268,10 +302,26 @@ tail -f ~/.local/state/piano-fluidsynth.log
   by your group. Check the `hidraw*` line in `/etc/udev/rules.d/60-sayo-numpad.rules`,
   run `sudo udevadm trigger --subsystem-match=hidraw --action=change`, and replug.
   Lighting changes are RAM-only by design (no flash save), so they revert when
-  the pad loses power unless the panel re-applies `lights.json` — which it does
-  on startup.
+  the pad loses power. The pad daemon re-applies the current scheme (locked
+  red, or your saved colours after unlock) on every (re)attach, so a replug
+  heals itself; if the daemon is down, *Re-apply saved* in the panel works too.
+- **Panel changes return 401.** A panel PIN is set. Click *Enter PIN…* in the
+  Numpad card (or send `X-Piano-Pin` / HTTP Basic with the PIN as password).
+  To disable it, use *Disable* next to the panel-PIN field — unless it comes
+  from `PIANO_WEB_PIN`, which must be removed from the service environment.
 - **`piano.local` does not resolve.** Install `avahi-daemon`; some networks
   block multicast DNS, in which case use the Pi's IP address.
+
+## Development
+
+Unit tests (no Pi hardware, FluidSynth, mido or ffplay needed — playback is
+faked and USB/HID access is stubbed):
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+GitHub Actions runs the same compile + test suite on every push.
 
 ## License
 
