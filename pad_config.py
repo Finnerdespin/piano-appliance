@@ -76,7 +76,8 @@ DEFAULT_KEYMAP = {
     "KEY_3": "restart",
     # row 5 right column:  '
     "KEY_4": "reset_defaults",
-    # row 6 (. NumLock Enter): unmapped ("-")
+    # row 6 (. NumLock Enter): Enter toggles the whole appliance off/on
+    "KEY_KPENTER": "power_toggle",
 }
 
 # Action id -> label shown in the panel.  The daemon implements each id in
@@ -99,4 +100,5 @@ ACTIONS = {
     "music_next": "Music: next track",
     "music_prev": "Music: previous track",
     "music_stop": "Music: stop",
+    "power_toggle": "Power off/on (appliance)",
 }

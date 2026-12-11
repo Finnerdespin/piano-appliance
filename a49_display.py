@@ -212,12 +212,49 @@ def song_title(name):
     return fix_text(root).strip() or fix_text(base).strip()
 
 
-def render_snapshot(snap, now=None):
+def is_power_off(cfg=None, snap=None):
+    """True when the appliance power config (or snapshot) says "off"."""
+    if isinstance(cfg, dict) and cfg.get("power") == "off":
+        return True
+    if isinstance(snap, dict):
+        if snap.get("power") == "off":
+            return True
+        snap_cfg = snap.get("config")
+        if isinstance(snap_cfg, dict) and snap_cfg.get("power") == "off":
+            return True
+    return False
+
+
+def blank_frame():
+    """A fully black frame."""
+    return bytes(FRAME_BYTES)
+
+
+def render_for_state(snap, cfg=None, now=None, overlay_frame=None):
+    """Choose the frame for a music snapshot + appliance config.
+
+    Appliance power off wins over everything (music, overlays and the
+    display mode): the frame is fully black.  Otherwise a live overlay
+    wins over the now-playing snapshot, and display "off" is black too.
+    """
+    cfg = cfg or {}
+    if is_power_off(cfg, snap):
+        return blank_frame()
+    if cfg.get("display") == "off":
+        return blank_frame()
+    if overlay_frame is not None:
+        return overlay_frame
+    return render_snapshot(snap, now=now)
+
+
+def render_snapshot(snap, now=None, cfg=None):
     """Build the 512-byte frame for a music snapshot dict.
 
     Layout: title on rows 0/8 (marquee-scrolled on row 0 when it does not
     fit two lines), progress bar at row 17, status/time on row 24.
     """
+    if is_power_off(cfg, snap):
+        return blank_frame()
     if now is None:
         now = time.monotonic()
     frame = bytearray(FRAME_BYTES)
@@ -425,12 +462,12 @@ def main(argv):
                 baseline = current
 
             # ---- choose the frame ----
-            if cfg.get("display") == "off":
-                frame = bytes(FRAME_BYTES)
-            elif overlay is not None and now < overlay[1]:
-                frame = overlay[0]
-            else:
-                frame = render_snapshot(snap, now=now)
+            # Appliance power off (cfg power == "off") renders fully black
+            # regardless of music, overlays or the display mode.
+            live_overlay = overlay[0] if overlay is not None and \
+                now < overlay[1] else None
+            frame = render_for_state(snap, cfg, now=now,
+                                     overlay_frame=live_overlay)
             if frame != last_frame:
                 disp.show(frame)
                 last_frame = frame

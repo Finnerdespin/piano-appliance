@@ -15,6 +15,7 @@ import os
 import re
 import select
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -98,6 +99,42 @@ class ResetGate:
     def cancel(self):
         self.deadline = None
         self.generation += 1
+
+
+def _autolock_seconds_from_env():
+    try:
+        return float(os.environ.get("PIANO_PAD_AUTOLOCK_SECONDS", "15.0"))
+    except (TypeError, ValueError):
+        return 15.0
+
+
+AUTOLOCK_SECONDS = _autolock_seconds_from_env()
+
+
+class IdleTimer:
+    """Track last pad activity; expire after a window of inactivity.
+
+    Pure state machine (like ResetGate), unit-tested without hardware.
+    ``touch(now)`` records activity.  ``expired(now, locked)`` is True
+    only when unlocked, activity was recorded, and at least ``window``
+    seconds have elapsed since the last touch.
+    """
+
+    def __init__(self, window=AUTOLOCK_SECONDS):
+        self.window = float(window)
+        self.last_activity = None
+
+    def touch(self, now):
+        self.last_activity = now
+
+    def expired(self, now, locked=False):
+        if locked or self.last_activity is None:
+            return False
+        return now - self.last_activity >= self.window
+
+    # Alias following the ResetGate-style predicate naming.
+    def is_expired(self, now, locked=False):
+        return self.expired(now, locked)
 
 
 # --------------------------------------------------------------------------- #
@@ -300,6 +337,7 @@ ACTION_HANDLERS = {
                            log("music prev")),
     "music_stop": lambda: (api("/api/music", {"action": "stop"}),
                            log("music stop")),
+    "power_toggle": None,  # handled specially in daemon(): works locked/off
 }
 
 
@@ -319,6 +357,37 @@ def action_volume_switch():
 
 
 ACTION_HANDLERS["volume_switch"] = action_volume_switch
+
+
+# Folder selection by digit key: 1-9 select a folder, 0 plays everything.
+# The key press is deferred briefly (see daemon loop) so typing the PIN to
+# lock does not spray playlist changes.
+FOLDER_DIGIT_DELAY = 0.7
+
+
+def action_playlist_digit(digit):
+    result = api("/api/music", {"action": "playlist", "value": int(digit)})
+    name = result.get("playlist")          # None = all, "" = top level
+    label = "all tracks" if name is None else (name or "(top level)")
+    log(f"playlist {digit}: {label} (digit {result.get('playlist_digit')})")
+
+
+SELFUPDATE_PATH = os.environ.get("PIANO_SELFUPDATE",
+                                 "/usr/local/bin/piano-selfupdate")
+
+
+def spawn_selfupdate():
+    """Kick the Pi's git self-update (detached; helper re-launches itself
+    as a transient service and restarts everything when done)."""
+    try:
+        subprocess.Popen(
+            ["sudo", "-n", SELFUPDATE_PATH],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+    except OSError as exc:
+        log(f"self-update: could not start helper ({exc})")
+        return
+    log("self-update: helper started (git pull + reinstall + restart)")
 
 
 def execute_factory_reset():
@@ -484,6 +553,12 @@ def daemon():
     entered = ""
     log(f"startup: {len(keymap)} keys mapped, target {PIANO_URL}, LOCKED")
 
+    # Appliance power (position 24 / Enter): while off, lights stay black
+    # and every other keymap action is ignored.  Tracked locally from the
+    # /api/power response; the pad daemon itself keeps running.
+    power_off = False
+    power_off_ignore_logged = False
+
     # Lighting follows the lock state and is re-applied whenever the pad
     # (re)attaches: locked = dim red on all keys, unlocked = saved colours.
     # Runs on a thread so HID transactions never block key handling; the
@@ -498,12 +573,20 @@ def daemon():
             if gen != lights_gen[0]:
                 return
             try:
-                n = sayo_lights.apply_for_lock_state(is_locked)
+                if power_off:
+                    n = sayo_lights.apply_all_off()
+                else:
+                    n = sayo_lights.apply_for_lock_state(is_locked)
             except (OSError, RuntimeError) as exc:
                 log(f"lights: {reason} failed ({exc})")
                 return
             if n:
-                state = "locked scheme" if is_locked else "saved colours"
+                if power_off:
+                    state = "power off (black)"
+                elif is_locked:
+                    state = "locked scheme"
+                else:
+                    state = "saved colours"
                 log(f"lights: {reason}: applied {state} on {n} keys")
 
         threading.Thread(target=work, daemon=True).start()
@@ -515,9 +598,12 @@ def daemon():
     # type the pad code again within RESET_ARM_SECONDS to execute.
     reset_gate = ResetGate()
 
+    # Auto-lock after AUTOLOCK_SECONDS idle (any key press/release counts).
+    idle_timer = IdleTimer()
+
     def _blink_reset(generation):
         while reset_gate.generation == generation and \
-                reset_gate.is_pending(time.monotonic()):
+                reset_gate.is_pending(time.monotonic()) and not power_off:
             try:
                 sayo_lights.apply(
                     {i: list(RESET_FLASH_RGB)
@@ -558,6 +644,8 @@ def daemon():
     last_restore = {}
 
     def restore_led_on_release(key):
+        if power_off:
+            return          # appliance off: keys stay black
         if reset_gate.is_pending(time.monotonic()):
             return          # flashing red for reset confirm; leave it alone
         led = KEY_TO_LED.get(key)
@@ -586,9 +674,27 @@ def daemon():
     last_action = {}
     last_scan = 0.0
     last_locked_log = 0.0
+    pending_digit = None        # deferred folder selection (digit string)
+    pending_digit_at = 0.0
 
     while True:
         now = time.monotonic()
+        if pending_digit is not None and not locked and \
+                not reset_gate.is_pending(now) and \
+                now - pending_digit_at >= FOLDER_DIGIT_DELAY:
+            digit = pending_digit
+            pending_digit = None
+            try:
+                action_playlist_digit(digit)
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                log(f"playlist {digit} failed: {exc}")
+        if idle_timer.expired(now, locked):
+            locked = True
+            entered = ""
+            reset_gate.cancel()
+            write_pad_status(True)
+            schedule_lights(True, "auto-locked after 15s idle")
+            log(f"auto-locked after {AUTOLOCK_SECONDS:g}s idle")
         if now - last_scan >= 5.0:
             last_scan = now
             present = set()
@@ -648,6 +754,7 @@ def daemon():
             if etype != EV_KEY or value not in (0, 1):
                 continue
             key = KEYS.get(code_num, f"CODE_{code_num}")
+            idle_timer.touch(time.monotonic())   # any press/release is use
 
             if value == 0:                  # key released
                 restore_led_on_release(key)
@@ -666,20 +773,66 @@ def daemon():
                 entered = (entered + DIGIT_KEYS[key])[-len(code):]
                 if entered == code:
                     entered = ""
+                    pending_digit = None   # PIN entry wins over folder select
                     if reset_gate.confirm(time.monotonic()):
                         # PIN re-entry after pressing reset: execute, don't lock
                         if not execute_factory_reset():
                             schedule_lights(locked, "reset failed")
                     else:
                         locked = not locked
+                        if not locked:
+                            idle_timer.touch(time.monotonic())
                         log("UNLOCKED" if not locked else "LOCKED")
                         write_pad_status(locked)
                         schedule_lights(locked,
                                         "unlocked" if not locked else "locked")
+                elif not locked and not reset_gate.is_pending(time.monotonic()):
+                    # Unlocked digit: choose folder (deferred, see loop top).
+                    pending_digit = DIGIT_KEYS[key]
+                    pending_digit_at = time.monotonic()
                 continue
 
             act = keymap.get(key)
             if not act:
+                continue
+            if act == "power_toggle":
+                # Appliance power: works while locked (and while off, to
+                # wake again), so special-case it before the locked check.
+                stamp = time.monotonic()
+                if stamp - last_action.get(key, 0) < 0.08:
+                    continue
+                last_action[key] = stamp
+                was_off = power_off
+                try:
+                    result = api("/api/power", {"action": "toggle"})
+                except (urllib.error.URLError, OSError, ValueError) as exc:
+                    log(f"{key}: power_toggle failed: {exc}")
+                    continue
+                new_power = result.get("power") if isinstance(result, dict) \
+                    else None
+                if new_power == "off":
+                    power_off = True
+                    power_off_ignore_logged = False
+                    log("appliance power off (piano stopped; Enter again to wake)")
+                elif new_power == "on":
+                    power_off = False
+                    power_off_ignore_logged = False
+                    log("appliance power on")
+                else:
+                    log(f"power_toggle: unexpected response {result!r}")
+                schedule_lights(locked,
+                                "power off" if power_off else "power on")
+                if was_off and not power_off:
+                    # Waking up also checks git for updates and applies
+                    # them itself — no SSH needed from another machine.
+                    spawn_selfupdate()
+                continue
+            if power_off:
+                # Digits above may still feed the PIN buffer, but all other
+                # keymap actions are ignored while off (logged once).
+                if not power_off_ignore_logged:
+                    power_off_ignore_logged = True
+                    log(f"power off: ignoring {key} -> {act}")
                 continue
             if locked:
                 stamp = time.monotonic()

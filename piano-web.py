@@ -61,6 +61,7 @@ DEFAULTS = {
     "volume_mode": "master",  # pad +5%/−5% keys steer: master | piano | music
     "music_volume": 100,      # persisted music (ffplay) volume %
     "piano_volume": 100,      # FluidSynth stream volume % (piano-only gain)
+    "power": "on",            # whole appliance: "on" | "off" (synth stopped)
 }
 
 os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
@@ -69,6 +70,31 @@ _lock = threading.Lock()
 _midi_out = None
 _midi_name = None
 _player = MusicPlayer()
+# Music was playing when the appliance was last switched off (only then is
+# it resumed on power-on).  Module global, set/cleared by api_power().
+_power_was_playing = False
+SELFUPDATE_PATH = os.environ.get("PIANO_SELFUPDATE", "/usr/local/bin/piano-selfupdate")
+
+
+def _spawn_selfupdate():
+    """Launch the root self-update helper detached; True when started.
+
+    The helper re-launches itself as a systemd transient service, pulls
+    the latest git master and reinstalls/restarts everything, so the Pi
+    updates itself without anyone SSH-ing in.
+    """
+    try:
+        subprocess.Popen(
+            ["sudo", "-n", SELFUPDATE_PATH],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        return True
+    except OSError:
+        return False
+
+
+def api_update():
+    return {"ok": True, "started": _spawn_selfupdate()}
 
 
 # --------------------------------------------------------------------------- #
@@ -100,6 +126,8 @@ def load_config():
     # migrate the pre-master mode name
     if cfg.get("volume_mode") not in ("master", "piano", "music"):
         cfg["volume_mode"] = "master"
+    if cfg.get("power") not in ("on", "off"):
+        cfg["power"] = "on"
     return cfg
 
 
@@ -267,6 +295,71 @@ def api_service(action):
     return {"ok": rc == 0, "message": (out or err).strip() or action}
 
 
+def _player_snapshot():
+    try:
+        snap = _player.snapshot()
+    except Exception:                    # noqa: BLE001 - music is best effort
+        return {}
+    return snap if isinstance(snap, dict) else {}
+
+
+def _player_play_toggle():
+    # The player's "play" handle toggles play/pause (see api_music).
+    try:
+        _player.handle("play")
+    except Exception:                    # noqa: BLE001 - music is best effort
+        pass
+
+
+def api_power(body=None):
+    """Toggle (or explicitly set) the whole appliance power state.
+
+    The Pi and this web daemon stay up; only the piano service is
+    stopped/started.  Music is paused on the way off and resumed on the
+    way on only when it was playing at switch-off (``_power_was_playing``).
+    Accepts {"action": "toggle"} (default), {"action": "on"|"off"}, or an
+    explicit {"power": "on"|"off"} target.
+    """
+    global _power_was_playing
+    if isinstance(body, str):
+        body = {"action": body}
+    body = body or {}
+    cfg = load_config()
+    current = cfg.get("power") if cfg.get("power") in ("on", "off") else "on"
+    action = str(body.get("action", "toggle") or "toggle").lower()
+    if action in ("on", "off"):
+        target = action
+    elif action == "toggle":
+        explicit = body.get("power", body.get("target", body.get("state")))
+        if explicit is not None:
+            target = str(explicit).lower()
+            if target not in ("on", "off"):
+                raise ValueError('power must be "on" or "off"')
+        else:
+            target = "off" if current == "on" else "on"
+    else:
+        raise ValueError('action must be "toggle", "on" or "off"')
+
+    if target == "off":
+        snap = _player_snapshot()
+        if current != "off":
+            # remember before pausing; only a real on->off transition sets it
+            _power_was_playing = bool(snap.get("playing"))
+        userctl("stop", SERVICE)
+        if snap.get("playing"):
+            _player_play_toggle()        # "play" toggles -> pause
+        cfg["power"] = "off"
+        save_config(cfg)
+    else:
+        userctl("start", SERVICE)
+        if _power_was_playing:
+            _player_play_toggle()        # resume only if playing at off
+        _power_was_playing = False
+        cfg["power"] = "on"
+        save_config(cfg)
+    return {"ok": True, "power": target}
+
+
 def _set_fluidsynth_volume(pct):
     """Set only FluidSynth's own stream volume (music stream unaffected).
 
@@ -319,6 +412,12 @@ def api_config(body):
         if str(body["volume_mode"]) not in ("master", "piano", "music"):
             raise ValueError('volume_mode must be "master", "piano" or "music"')
         cfg["volume_mode"] = str(body["volume_mode"])
+        changed = True
+
+    if "power" in body:
+        if str(body["power"]) not in ("on", "off"):
+            raise ValueError('power must be "on" or "off"')
+        cfg["power"] = str(body["power"])
         changed = True
 
     if "sink_volume" in body:
@@ -794,6 +893,7 @@ def api_health():
         "pad_node": node,
         "pad_locked": (load_pad_status() or {}).get("locked"),
         "volume_mode": cfg.get("volume_mode", "master"),
+        "power": cfg.get("power", "on"),
         "pad_code_custom": os.path.exists(PAD_CODE_PATH),
         "web_pin_set": web_pin_set(),
         "lights_saved": bool(sayo_lights.load_saved()),
@@ -957,6 +1057,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(api_web_pin(self._body()))
             elif self.path == "/api/volume-mode":
                 self._json(api_volume_mode(self._body()))
+            elif self.path == "/api/power":
+                self._json(api_power(self._body()))
+            elif self.path == "/api/update":
+                self._json(api_update())
             elif self.path == "/api/reset":
                 self._json(api_reset_defaults())
             else:
@@ -1225,6 +1329,13 @@ PAGE = r"""<!doctype html>
         <option value="music">Music volume only</option>
       </select>
       <span class="hint" style="margin:0">The numpad SWITCH key (top row, 3rd) cycles this too.</span>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <label class="hint" style="margin:0">Appliance power</label>
+      <span class="pill"><span class="dot ok" id="power-dot"></span><span id="power-state">on</span></span>
+      <button id="power-toggle" onclick="togglePower()">Power off</button>
+      <button onclick="checkUpdates()">Check for updates</button>
+      <span class="hint" style="margin:0">Stops/starts the piano (and pauses/resumes music); the Pi and panel stay up. The pad Enter key does the same.</span>
     </div>
   </div>
 
@@ -1534,11 +1645,11 @@ function renderMusic(s) {
   const plSel = $('music-playlist');
   if (plSel) {
     const lists = s.playlists || [];
-    const sig = lists.map(p => p.name + ':' + p.count).join('|');
+    const sig = lists.map((p, i) => (p.digit == null ? i + 1 : p.digit) + ':' + p.name + ':' + p.count).join('|');
     if (plSel.dataset.sig !== sig) {
       plSel.dataset.sig = sig;
-      plSel.innerHTML = '<option value="__all__">All tracks</option>' + lists.map(p =>
-        `<option value="${p.name === '' ? '__top__' : esc(p.name)}">${esc(p.name || '(top level)')} (${p.count})</option>`
+      plSel.innerHTML = '<option value="__all__">0. All tracks</option>' + lists.map((p, i) =>
+        `<option value="${p.name === '' ? '__top__' : esc(p.name)}">${p.digit == null ? i + 1 : p.digit}. ${esc(p.name || '(top level)')} (${p.count})</option>`
       ).join('');
     }
     const want = s.playlist == null ? '__all__' : (s.playlist === '' ? '__top__' : s.playlist);
@@ -1830,7 +1941,28 @@ async function loadHealth() {
         + '    panel uptime: ' + Math.floor((h.uptime_s || 0) / 60) + ' min',
     ];
     $('health').textContent = lines.join('\n');
+    const off = h.power === 'off';
+    const pState = $('power-state'), pDot = $('power-dot'), pBtn = $('power-toggle');
+    if (pState) pState.textContent = off ? 'off' : 'on';
+    if (pDot) pDot.className = 'dot' + (off ? ' bad' : ' ok');
+    if (pBtn) pBtn.textContent = off ? 'Power on' : 'Power off';
   } catch (e) { $('health').textContent = 'Health unavailable: ' + e.message; }
+}
+
+async function togglePower() {
+  try {
+    const r = await api('/api/power', {action: 'toggle'});
+    toast(r.power === 'off' ? 'Appliance off' : 'Appliance on');
+    loadHealth();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function checkUpdates() {
+  try {
+    const r = await api('/api/update', {});
+    toast(r.started ? 'Self-update started — watch piano-update.log; services will restart'
+                    : 'Self-update helper not available on this Pi yet');
+  } catch (e) { toast(e.message, true); }
 }
 
 function downloadBackup() {

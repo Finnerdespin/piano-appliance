@@ -5,6 +5,7 @@
   "KEY_B": "music_play",
   "KEY_I": "volume_up",
   "KEY_KPSLASH": "music_start",
+  "KEY_KPENTER": "power_toggle",
   "KEY_KPPLUS": "toggle",
   "KEY_R": "mute",
   "KEY_S": "volume_down",

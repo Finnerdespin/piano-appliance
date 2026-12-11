@@ -106,6 +106,8 @@ class MusicPlayer:
                 self._set_volume_locked(value)
             elif action == "playlist":
                 self._set_playlist_locked(value)
+            elif action == "playlist_digit":
+                self._set_playlist_digit_locked(value)
             else:
                 raise ValueError("unsupported action")
             return self._snapshot_locked()
@@ -128,7 +130,62 @@ class MusicPlayer:
         for t in self._tracks:
             folder = t.get("folder", "")
             counts[folder] = counts.get(folder, 0) + 1
-        return [{"name": name, "count": counts[name]} for name in sorted(counts)]
+        # "digit" is the folder's 1-based index in this sorted order: the
+        # pad digit key that selects it (1 = first folder, top level ""
+        # when present). Folders past the ninth have a digit > 9 and no key.
+        return [{"name": name, "count": counts[name], "digit": i + 1}
+                for i, name in enumerate(sorted(counts))]
+
+    def _playlist_digit_locked(self, folders=None):
+        # 0 = all tracks; otherwise the active folder's 1-based index in
+        # the sorted playlist order, or None if it is no longer listed.
+        if self._playlist is None:
+            return 0
+        if folders is None:
+            folders = self._folders_locked()
+        for i, p in enumerate(folders):
+            if p["name"] == self._playlist:
+                return p.get("digit", i + 1)
+        return None
+
+    @staticmethod
+    def _playlist_digit_value(value):
+        """Digit int for digit-shaped values (0-9 int or "0"-"9"), else None.
+
+        Bools are rejected (True is an int in Python, not a pad key).
+        Multi-character strings stay folder names, even ones like "10".
+        """
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        if isinstance(value, str):
+            text = value.strip()
+            if len(text) == 1 and text in "0123456789":
+                return int(text)
+        return None
+
+    def set_playlist_digit(self, value):
+        """Select a playlist by pad digit: 0 = all, 1-9 = Nth folder."""
+        with self._lock:
+            self._set_playlist_digit_locked(value)
+            return self._snapshot_locked()
+
+    def _set_playlist_digit_locked(self, value):
+        digit = self._playlist_digit_value(value)
+        if digit is None or not 0 <= digit <= 9:
+            raise ValueError(f"playlist digit must be 0-9: {value!r}")
+        if digit == 0:
+            self._playlist = None
+            self._history = []
+            return
+        folders = self._folders_locked()
+        if digit > len(folders):
+            raise ValueError(f"unknown playlist digit: {digit}")
+        self._playlist = folders[digit - 1]["name"]
+        self._history = []
 
     def _play_indices_locked(self):
         if self._playlist is None:
@@ -138,7 +195,13 @@ class MusicPlayer:
 
     def _set_playlist_locked(self, value):
         # "__all__" = every track; "__top__" = the top-level folder (name "");
-        # anything else is a folder name from the snapshot's playlist list.
+        # a digit (0/"0" = all, 1..9 = Nth folder in sorted order) selects
+        # by pad key; anything else is a folder name from the snapshot list.
+        # Note: a folder literally named "0".."9" is shadowed by its digit.
+        digit = self._playlist_digit_value(value)
+        if digit is not None and 0 <= digit <= 9:
+            self._set_playlist_digit_locked(digit)
+            return
         if value is None or str(value) in ("__all__", "all"):
             self._playlist = None
             self._history = []
@@ -302,6 +365,7 @@ class MusicPlayer:
     # internal helpers (lock must be held unless noted)
     # ------------------------------------------------------------------ #
     def _snapshot_locked(self):
+        folders = self._folders_locked()
         cur = self._current_locked()
         proc_alive = self._proc is not None and self._proc.poll() is None
         playing = proc_alive and not self._paused
@@ -323,7 +387,8 @@ class MusicPlayer:
             "duration_s": (round(cur["duration"], 1)
                            if cur and cur.get("duration") else None),
             "playlist": self._playlist,
-            "playlists": self._folders_locked(),
+            "playlist_digit": self._playlist_digit_locked(folders),
+            "playlists": folders,
         }
 
     def _peek_next_locked(self):

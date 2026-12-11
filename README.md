@@ -187,7 +187,13 @@ Default bindings (`keymap.json`):
 | `>` | previous track | `/` | restart track |
 | `b` | music play/pause | `x` | next track |
 | `+` | start/stop piano | `"` | restart piano |
-| `'` | **RESET all settings + restart** | `.` `NumLock` `Enter` | — (unmapped) |
+| `'` | RESET (confirm by PIN) | `Enter` | power off/on + self-update |
+| `.` `NumLock` | — (unmapped) | | digits 1–9 / 0: folder / all |
+
+While unlocked, digit keys also choose the music folder (see Music): `1`–`9`
+select the 1st–9th folder, `0` plays everything. They still feed the PIN
+buffer, and the folder change is deferred half a second so typing the PIN
+to lock does not spray playlist switches while the code is being typed.
 
 Keys are debounced at 80 ms and the device is re-scanned every 5 s, so
 unplugging the pad is harmless.
@@ -207,13 +213,18 @@ The code is resolved as:
 
 The code itself is never logged.
 
+The pad also **auto-locks after 15 seconds** without any key press or
+release (`PIANO_PAD_AUTOLOCK_SECONDS` overrides the window). Auto-lock
+cancels any armed reset confirmation, returns the keys to dim red and
+publishes the locked state like a manual lock.
+
 ### Editing keys, PIN and lights from the panel
 
 The **Numpad** card on `piano.local` edits everything above without touching
 files:
 
 - **Key map** — a dropdown per remappable key (the 10 digit positions stay
-  fixed: they feed the PIN and the music transport). *Save keys* writes
+  fixed for the PIN and folder selection). *Save keys* writes
   `~/.config/piano-pad/keymap.json` and restarts `piano-pad.service`, which
   comes back locked. Unknown keys/actions and remapping a digit key are
   rejected with HTTP 400.
@@ -250,6 +261,25 @@ temperature and panel uptime (`GET /api/health`).
 saved lights, health snapshot and the track list — both PIN codes are
 deliberately excluded, so keep the file somewhere safe anyway.
 
+### Power (position 24) and self-update
+
+Position 24 (`Enter`) toggles the appliance power (it works even while
+locked). Turning **off** stops the piano service, pauses the music (it
+remembers whether it was playing), blanks the A49 display and turns every
+pad light off. The Pi and the pad daemon stay alive — pressing Enter
+again turns everything back on, resumes the music if it was playing, and
+restores the lock-appropriate lighting. While off, all other pad actions
+are ignored. The panel's System card has the same toggle.
+
+Waking up **also checks git for updates**: the pad triggers the root
+self-update helper (`/usr/local/bin/piano-selfupdate`, narrowly sudoers-
+allowed), which re-launches detached, fast-forwards the
+`~/piano-appliance` clone, byte-compiles, reinstalls scripts/units/udev
+rules and restarts the services. The panel's *Check for updates* button
+(`POST /api/update`) does the same on demand. Logs land in
+`~/.local/state/piano-update.log` — after the one-time install of this
+helper, the Pi updates itself; nobody needs to SSH in to update it.
+
 ### Music transport
 
 When unlocked, the four keys in row 2 (positions 5–8) control the player —
@@ -262,9 +292,14 @@ they are ordinary keymap bindings, so they can be remapped in the panel:
 | 7 | `b` (`KEY_B`) | play / pause |
 | 8 | `x` (`KEY_X`) | next track |
 
-The digit keys are PIN-only: they feed the PIN buffer and nothing else, so a
-code containing 4, 5 or 6 never disturbs playback. (Earlier versions put
-transport on digits 4/5/6 with hold-4 for previous; that has moved to row 2.)
+The digit keys double as folder selectors while unlocked: **1–9** choose
+the 1st–9th folder (in the panel's sorted folder order, top-level songs
+count as the first folder) and **0** plays all songs again. Only the chosen
+folder is then played (next/prev/auto-advance stay inside it) until you
+pick another folder or `0`. The selection is deferred by 0.7 s after the
+last digit, so typing the PIN to lock does not flip folders mid-code;
+digits always still feed the PIN buffer. (Earlier versions put transport
+on digits 4/5/6 with hold-4 for previous; that has moved to row 2.)
 
 ### Pad volume keys and SWITCH
 

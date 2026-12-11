@@ -1,0 +1,4 @@
+# Allow the appliance user to run exactly the self-update helper (no args)
+# as root, so piano-pad.py and piano-web.py can trigger a git self-update
+# without an interactive password.  Installed by install.sh / the helper.
+__APP_USER__ ALL=(root) NOPASSWD: /usr/local/bin/piano-selfupdate

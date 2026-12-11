@@ -243,6 +243,24 @@ def apply_saved():
 # (speed etc.) are not hardware-confirmed for this generation.
 LOCKED_RGB = [72, 0, 0]
 
+# Black shown on every key while the appliance is powered off.
+OFF_RGB = [0, 0, 0]
+
+
+def all_off_colors():
+    """Colour map with every LED black, as {led_index: [r, g, b]}."""
+    return {i: list(OFF_RGB) for i in range(LED_COUNT)}
+
+
+def apply_all_off():
+    """Set every LED static black (appliance power-off state).
+
+    ``apply()`` forces each record to a static fixed colour with no press
+    event, so black stays black until something else is applied.  Raises
+    RuntimeError/OSError when the pad cannot be reached, like ``apply()``.
+    """
+    return apply(all_off_colors())
+
 
 def apply_for_lock_state(locked):
     """Apply the lighting for a lock state.

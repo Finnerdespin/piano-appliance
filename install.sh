@@ -73,6 +73,13 @@ sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=input --action=change
 sudo udevadm trigger --subsystem-match=hidraw --action=change
 
+echo "==> Installing the git self-update helper (pad Enter key / panel button)"
+sudo install -m 755 "$REPO_DIR/deploy/piano-selfupdate.sh" /usr/local/bin/piano-selfupdate
+sed -e "s#__APP_USER__#$USER_NAME#g" "$REPO_DIR/deploy/piano-selfupdate.sudoers" \
+  | sudo tee /etc/sudoers.d/piano-selfupdate >/dev/null
+sudo chmod 440 /etc/sudoers.d/piano-selfupdate
+sudo visudo -cf /etc/sudoers.d/piano-selfupdate >/dev/null
+
 echo "==> Disabling the stock FluidSynth service (we run our own)"
 sudo systemctl disable --now fluidsynth.service 2>/dev/null || true
 

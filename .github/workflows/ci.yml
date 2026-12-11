@@ -15,6 +15,6 @@ jobs:
       - name: Install mido (used by piano-web.py; tests stub it if absent)
         run: pip install mido
       - name: Compile everything
-        run: python3 -m py_compile piano.py piano-web.py piano-pad.py music_player.py pad_config.py sayo_lights.py a49_display.py a49_font.py
+        run: python3 -m py_compile piano.py piano-web.py piano-pad.py music_player.py pad_config.py sayo_lights.py a49_display.py a49_font.py && bash -n deploy/piano-selfupdate.sh install.sh
       - name: Unit tests
         run: python3 -m unittest discover -s tests -v

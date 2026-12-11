@@ -143,7 +143,8 @@ class MusicPlayerTests(unittest.TestCase):
         snap = player.snapshot()
         self.assertEqual(snap["volume"], 100)
         self.assertIsNone(snap["playlist"])
-        self.assertEqual(snap["playlists"], [{"name": "", "count": 3}])
+        self.assertEqual(snap["playlist_digit"], 0)
+        self.assertEqual(snap["playlists"], [{"name": "", "count": 3, "digit": 1}])
         self.assertEqual(snap["elapsed_s"], 0.0)
         self.assertIsNone(snap["duration_s"])   # dummy files do not probe
         self.assertTrue(all(t["folder"] == "" for t in snap["tracks"]))
@@ -163,8 +164,8 @@ class MusicPlayerTests(unittest.TestCase):
             self, files=("rock/one.mp3", "rock/two.mp3", "jazz/three.mp3"))
         snap = player.snapshot()
         self.assertEqual(snap["playlists"],
-                         [{"name": "jazz", "count": 1},
-                          {"name": "rock", "count": 2}])
+                         [{"name": "jazz", "count": 1, "digit": 1},
+                          {"name": "rock", "count": 2, "digit": 2}])
         snap = player.handle("playlist", value="rock")
         self.assertEqual(snap["playlist"], "rock")
         one = [t for t in snap["tracks"] if t["name"] == "one.mp3"][0]
@@ -182,6 +183,84 @@ class MusicPlayerTests(unittest.TestCase):
         self.assertIsNone(snap["playlist"])
         with self.assertRaises(ValueError):
             player.handle("playlist", value="nope")
+
+    def test_playlist_digit_selects_nth_folder(self):
+        # sorted folders: "" (top level, digit 1), jazz (2), rock (3)
+        player, _ = make_player(
+            self, files=("top.mp3", "jazz/three.mp3",
+                         "rock/one.mp3", "rock/two.mp3"))
+        snap = player.snapshot()
+        self.assertEqual(snap["playlists"],
+                         [{"name": "", "count": 1, "digit": 1},
+                          {"name": "jazz", "count": 1, "digit": 2},
+                          {"name": "rock", "count": 2, "digit": 3}])
+        self.assertEqual(snap["playlist_digit"], 0)
+
+        snap = player.handle("playlist", value=1)
+        self.assertEqual(snap["playlist"], "")
+        self.assertEqual(snap["playlist_digit"], 1)
+
+        snap = player.handle("playlist", value="2")
+        self.assertEqual(snap["playlist"], "jazz")
+        self.assertEqual(snap["playlist_digit"], 2)
+
+        snap = player.handle("playlist_digit", value=3)
+        self.assertEqual(snap["playlist"], "rock")
+        self.assertEqual(snap["playlist_digit"], 3)
+
+        # transport stays scoped to the digit-selected folder
+        one = [t for t in snap["tracks"] if t["name"] == "one.mp3"][0]
+        snap = player.handle("select", one["id"])
+        self.assertEqual(player.handle("next")["name"], "two.mp3")
+        snap = player.handle("next")   # stops at the folder end
+        self.assertEqual(snap["name"], "two.mp3")
+        self.assertFalse(snap["playing"])
+        self.assertEqual(snap["playlist_digit"], 3)
+
+        # selecting by name reports the same digit; __all__ resets to 0
+        snap = player.handle("playlist", value="jazz")
+        self.assertEqual(snap["playlist_digit"], 2)
+        snap = player.handle("playlist", value="__all__")
+        self.assertIsNone(snap["playlist"])
+        self.assertEqual(snap["playlist_digit"], 0)
+
+    def test_playlist_digit_zero_means_all(self):
+        player, _ = make_player(
+            self, files=("top.mp3", "rock/one.mp3"))
+        for value in (0, "0"):
+            player.handle("playlist", value="rock")
+            snap = player.handle("playlist", value=value)
+            self.assertIsNone(snap["playlist"])
+            self.assertEqual(snap["playlist_digit"], 0)
+        player.handle("playlist", value="rock")
+        snap = player.handle("playlist_digit", value=0)
+        self.assertIsNone(snap["playlist"])
+        self.assertEqual(snap["playlist_digit"], 0)
+        snap = player.set_playlist_digit("1")   # first folder = top level
+        self.assertEqual(snap["playlist"], "")
+        self.assertEqual(snap["playlist_digit"], 1)
+
+    def test_playlist_digit_out_of_range_raises(self):
+        player, _ = make_player(
+            self, files=("top.mp3", "rock/one.mp3"))   # only 2 folders
+        for action, value in (("playlist", 3), ("playlist", "9"),
+                              ("playlist_digit", 9), ("playlist_digit", "3")):
+            with self.assertRaises(ValueError, msg=f"{action} {value!r}"):
+                player.handle(action, value=value)
+        # no folders at all: any non-zero digit is out of range
+        empty, _ = make_player(self, files=())
+        with self.assertRaises(ValueError):
+            empty.handle("playlist", value=1)
+        self.assertEqual(empty.handle("playlist", value=0)["playlist_digit"], 0)
+
+    def test_playlist_digit_invalid_values_raise(self):
+        player, _ = make_player(self)
+        for value in (-1, 10, "x", "", None, True, 1.5):
+            with self.assertRaises(ValueError, msg=f"digit {value!r}"):
+                player.handle("playlist_digit", value=value)
+        # failed attempts leave the active playlist untouched
+        self.assertIsNone(player.snapshot()["playlist"])
+        self.assertEqual(player.snapshot()["playlist_digit"], 0)
 
 
 class SayoLightsTests(unittest.TestCase):
@@ -558,6 +637,269 @@ class BackupTests(unittest.TestCase):
                 self.assertNotIn("web-pin", name)
                 self.assertNotIn("code", name)
 
+
+class IdleTimerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location(
+            "piano_pad_idle", os.path.join(REPO, "piano-pad.py"))
+        cls.pad = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.pad)
+
+    def test_touch_resets_window(self):
+        timer = self.pad.IdleTimer(window=15.0)
+        timer.touch(100.0)
+        self.assertFalse(timer.expired(114.9, locked=False))
+        timer.touch(110.0)
+        self.assertFalse(timer.expired(124.9, locked=False))
+        self.assertTrue(timer.expired(125.0, locked=False))
+
+    def test_expiry_boundary(self):
+        timer = self.pad.IdleTimer(window=15.0)
+        timer.touch(100.0)
+        self.assertFalse(timer.expired(100.0, locked=False))
+        self.assertFalse(timer.expired(114.9, locked=False))
+        self.assertTrue(timer.expired(115.0, locked=False))
+        self.assertTrue(timer.expired(200.0, locked=False))
+
+    def test_locked_state_unaffected(self):
+        timer = self.pad.IdleTimer(window=15.0)
+        timer.touch(100.0)
+        self.assertFalse(timer.expired(115.0, locked=True))
+        self.assertFalse(timer.expired(10000.0, locked=True))
+        # also unaffected when never touched
+        untouched = self.pad.IdleTimer(window=15.0)
+        self.assertFalse(untouched.expired(10000.0, locked=True))
+        self.assertFalse(untouched.expired(10000.0, locked=False))
+
+    def test_default_window_uses_autolock_seconds(self):
+        timer = self.pad.IdleTimer()
+        self.assertEqual(timer.window, self.pad.AUTOLOCK_SECONDS)
+        timer.touch(0.0)
+        boundary = self.pad.AUTOLOCK_SECONDS
+        self.assertFalse(timer.expired(boundary - 0.1, locked=False))
+        self.assertTrue(timer.expired(boundary, locked=False))
+
+    def test_touch_after_expiry_starts_new_window(self):
+        timer = self.pad.IdleTimer(window=15.0)
+        timer.touch(0.0)
+        self.assertTrue(timer.expired(15.0, locked=False))
+        timer.touch(20.0)
+        self.assertFalse(timer.expired(34.9, locked=False))
+        self.assertTrue(timer.expired(35.0, locked=False))
+
+
+class PowerPadConfigTests(unittest.TestCase):
+    """Task 4: position 24 (Enter) defaults to the appliance power toggle."""
+
+    def test_kpenter_bound_to_power_toggle(self):
+        self.assertEqual(pad_config.DEFAULT_KEYMAP["KEY_KPENTER"],
+                         "power_toggle")
+        self.assertEqual(pad_config.ACTIONS["power_toggle"],
+                         "Power off/on (appliance)")
+        pos24 = [p for p in pad_config.POSITIONS if p["pos"] == 24][0]
+        self.assertEqual(pos24["key"], "KEY_KPENTER")
+        self.assertIn("KEY_KPENTER", pad_config.MAPPABLE_KEYS)
+
+
+class SayoAllOffTests(unittest.TestCase):
+    """Task 4: apply_all_off() sets every LED static black."""
+
+    def test_apply_all_off_covers_every_led_black(self):
+        seen = {}
+        old_apply = sayo_lights.apply
+        sayo_lights.apply = lambda colors: seen.update(colors) or 24
+        self.addCleanup(setattr, sayo_lights, "apply", old_apply)
+        self.assertEqual(sayo_lights.apply_all_off(), 24)
+        self.assertEqual(sorted(seen), list(range(sayo_lights.LED_COUNT)))
+        self.assertTrue(all(rgb == [0, 0, 0] for rgb in seen.values()))
+        self.assertEqual(sayo_lights.all_off_colors(),
+                         {i: [0, 0, 0] for i in range(24)})
+
+    def test_all_off_record_is_static_without_press_event(self):
+        record = {"action": 0, "values": [0, 0, 1, 10, 20, 30, 100, 100, 1]}
+        out = sayo_lights.record_for_rgb(record, sayo_lights.OFF_RGB)
+        self.assertEqual(out["values"][0], 0)    # fixed colour
+        self.assertEqual(out["values"][2], 0)    # no press event
+        self.assertEqual(out["values"][3:6], [0, 0, 0])
+
+
+class DisplayPowerOffTests(unittest.TestCase):
+    """Task 4: config power == "off" renders a fully black frame."""
+
+    SNAP = {"name": "My Song.mp3", "current": 0, "playing": True,
+            "tracks": [{}]}
+
+    def test_blank_when_power_off_regardless_of_music_and_overlay(self):
+        blank = bytes(a49_display.FRAME_BYTES)
+        overlay = a49_display.render_overlay("VOLUME", "65%")
+        self.assertTrue(any(overlay))
+        self.assertEqual(
+            a49_display.render_for_state(
+                self.SNAP, {"power": "off", "display": "song"},
+                overlay_frame=overlay),
+            blank)
+        self.assertEqual(
+            a49_display.render_snapshot(self.SNAP, cfg={"power": "off"}),
+            blank)
+        self.assertEqual(
+            a49_display.render_snapshot(dict(self.SNAP, power="off")),
+            blank)
+
+    def test_on_renders_normally(self):
+        frame = a49_display.render_for_state(
+            self.SNAP, {"power": "on", "display": "song"})
+        self.assertEqual(len(frame), 512)
+        self.assertTrue(any(frame))
+        self.assertEqual(a49_display.blank_frame(), bytes(512))
+
+
+class _StubPowerPlayer:
+    """Music player stand-in: "play" toggles play/pause, like the real one."""
+
+    def __init__(self, playing):
+        self.playing = playing
+        self.calls = []
+
+    def snapshot(self):
+        return {"playing": self.playing, "paused": not self.playing,
+                "tracks": []}
+
+    def handle(self, action, track_id=None, value=None):
+        self.calls.append(action)
+        if action == "play":
+            self.playing = not self.playing
+        return self.snapshot()
+
+
+class WebPowerTests(unittest.TestCase):
+    """Task 4: config validation plus api_power toggle with stubbed
+    userctl/player (systemctl and audio must never be touched here)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.web = load_web_module()
+
+    def setUp(self):
+        web = self.web
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._saved = {name: getattr(web, name) for name in
+                       ("CONFIG_PATH", "CONFIG_DIR", "_player", "userctl",
+                        "_power_was_playing", "_service_state")}
+        web.CONFIG_PATH = os.path.join(self._tmp.name, "config.json")
+        web.CONFIG_DIR = self._tmp.name
+        web._power_was_playing = False
+        self.ctl_calls = []
+
+        def fake_userctl(*args, **kwargs):
+            self.ctl_calls.append((args, kwargs))
+            return (0, "", "")
+
+        web.userctl = fake_userctl
+        self._old_env = os.environ.pop("PIANO_WEB_PIN", None)
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        web = self.web
+        for name, value in self._saved.items():
+            setattr(web, name, value)
+        os.environ.pop("PIANO_WEB_PIN", None)
+        if self._old_env is not None:
+            os.environ["PIANO_WEB_PIN"] = self._old_env
+
+    def _ctl_actions(self):
+        return [args for args, _kwargs in self.ctl_calls]
+
+    def test_config_power_default_validation_and_persistence(self):
+        web = self.web
+        self.assertEqual(web.load_config()["power"], "on")
+        web.api_config({"power": "off"})
+        self.assertEqual(web.load_config()["power"], "off")
+        web.api_config({"power": "on"})
+        self.assertEqual(web.load_config()["power"], "on")
+        with self.assertRaises(ValueError):
+            web.api_config({"power": "banana"})
+
+    def test_toggle_off_pauses_and_toggle_on_resumes_when_playing(self):
+        web = self.web
+        player = _StubPowerPlayer(playing=True)
+        web._player = player
+
+        result = web.api_power({"action": "toggle"})
+        self.assertEqual(result, {"ok": True, "power": "off"})
+        self.assertEqual(web.load_config()["power"], "off")
+        self.assertEqual(self._ctl_actions(), [("stop", "piano.service")])
+        self.assertEqual(player.calls, ["play"])     # toggled -> paused
+        self.assertFalse(player.playing)
+        self.assertTrue(web._power_was_playing)
+
+        result = web.api_power({"action": "toggle"})
+        self.assertEqual(result, {"ok": True, "power": "on"})
+        self.assertEqual(web.load_config()["power"], "on")
+        self.assertEqual(self._ctl_actions(),
+                         [("stop", "piano.service"),
+                          ("start", "piano.service")])
+        self.assertEqual(player.calls, ["play", "play"])  # resumed
+        self.assertTrue(player.playing)
+        self.assertFalse(web._power_was_playing)
+
+    def test_no_pause_or_resume_when_music_was_not_playing(self):
+        web = self.web
+        player = _StubPowerPlayer(playing=False)
+        web._player = player
+        self.assertEqual(web.api_power({"action": "toggle"})["power"], "off")
+        self.assertFalse(web._power_was_playing)
+        self.assertEqual(web.api_power({"action": "toggle"})["power"], "on")
+        self.assertEqual(player.calls, [])           # never toggled
+        self.assertEqual(self._ctl_actions(),
+                         [("stop", "piano.service"),
+                          ("start", "piano.service")])
+
+    def test_explicit_targets_and_repeated_off_preserves_was_playing(self):
+        web = self.web
+        player = _StubPowerPlayer(playing=True)
+        web._player = player
+        self.assertEqual(web.api_power({"action": "off"})["power"], "off")
+        self.assertTrue(web._power_was_playing)
+        # repeated explicit off must not forget that music was playing
+        self.assertEqual(web.api_power({"action": "off"})["power"], "off")
+        self.assertTrue(web._power_was_playing)
+        self.assertEqual(player.calls, ["play"])     # paused only once
+        self.assertEqual(web.api_power({"action": "on"})["power"], "on")
+        self.assertTrue(player.playing)              # resumed once
+        self.assertEqual(player.calls, ["play", "play"])
+        self.assertFalse(web._power_was_playing)
+
+    def test_invalid_power_action_rejected(self):
+        web = self.web
+        web._player = _StubPowerPlayer(playing=False)
+        with self.assertRaises(ValueError):
+            web.api_power({"action": "spin"})
+        self.assertEqual(web.load_config()["power"], "on")
+        self.assertEqual(self.ctl_calls, [])
+
+    def test_health_gains_power(self):
+        web = self.web
+        web._player = _StubPowerPlayer(playing=False)
+        web._service_state = lambda *a, **k: "active"
+        web.api_config({"power": "off"})
+        self.assertEqual(web.api_health()["power"], "off")
+        web.api_config({"power": "on"})
+        self.assertEqual(web.api_health()["power"], "on")
+
+    def test_api_update_spawns_selfupdate_helper(self):
+        web = self.web
+        calls = []
+        old = web._spawn_selfupdate
+        web._spawn_selfupdate = lambda: calls.append(True) or True
+        try:
+            result = web.api_update()
+        finally:
+            web._spawn_selfupdate = old
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["started"])
+        self.assertEqual(calls, [True])
 
 if __name__ == "__main__":
     unittest.main()
