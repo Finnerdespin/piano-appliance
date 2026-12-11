@@ -283,11 +283,18 @@ keyboard — knobs included — passes through to FluidSynth unchanged.
 
 ### Reset (position 20)
 
-Position 20 (`'`) is a factory reset: pressing it (unlocked) restores the
-piano config, key map, pad PIN (default `2327`), panel PIN (cleared) and
-saved lights (all white), then restarts the piano and pad services. There is
-no confirmation and no undo — it is a deliberate, logged action, so treat
-that key with respect.
+Position 20 (`'`) is a factory reset with a two-step confirm, so it cannot
+fire by accident:
+
+1. Press `'` while unlocked. Nothing resets yet — every key starts
+   **flashing red** and the daemon logs `RESET armed`.
+2. Type the pad code again within 15 seconds. The reset executes: piano
+   config, key map, pad PIN (default `2327`), panel PIN (cleared) and saved
+   lights (all white) return to defaults, then the piano and pad services
+   restart.
+
+Letting the window lapse, or pressing `'` again, cancels it and restores
+the normal lighting. There is still no undo once confirmed.
 
 ### A49 display (now playing)
 

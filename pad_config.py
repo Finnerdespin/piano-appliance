@@ -93,7 +93,7 @@ ACTIONS = {
     "chord": "Play test chord",
     "chime": "Toggle ready chime",
     "volume_switch": "Switch pad volume keys: master / piano / music",
-    "reset_defaults": "RESET all settings to defaults + restart",
+    "reset_defaults": "RESET: press, then re-enter PIN to confirm factory reset",
     "music_play": "Music: play / pause",
     "music_start": "Music: restart track",
     "music_next": "Music: next track",

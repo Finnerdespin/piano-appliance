@@ -505,6 +505,41 @@ class VolumeModeTests(unittest.TestCase):
         self.assertEqual(lights.get(23), [255, 255, 255])
 
 
+class ResetGateTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location(
+            "piano_pad", os.path.join(REPO, "piano-pad.py"))
+        cls.pad = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.pad)
+
+    def test_begin_then_confirm_within_window(self):
+        gate = self.pad.ResetGate(window=15.0)
+        self.assertFalse(gate.is_pending(100.0))
+        self.assertTrue(gate.begin(100.0))
+        self.assertTrue(gate.is_pending(114.9))
+        self.assertTrue(gate.confirm(110.0))
+        self.assertFalse(gate.is_pending(110.0))
+        self.assertFalse(gate.confirm(110.0))   # one-shot
+
+    def test_confirm_after_expiry_fails(self):
+        gate = self.pad.ResetGate(window=15.0)
+        self.assertTrue(gate.begin(100.0))
+        self.assertFalse(gate.is_pending(115.0))
+        self.assertFalse(gate.confirm(120.0))
+
+    def test_second_begin_disarms(self):
+        gate = self.pad.ResetGate(window=15.0)
+        self.assertTrue(gate.begin(0.0))
+        self.assertFalse(gate.begin(5.0))
+        self.assertFalse(gate.is_pending(6.0))
+        self.assertFalse(gate.confirm(6.0))
+
+    def test_flash_colours(self):
+        self.assertEqual(self.pad.RESET_FLASH_RGB, [255, 0, 0])
+        self.assertEqual(self.pad.RESET_FLASH_OFF_RGB, [0, 0, 0])
+
+
 class BackupTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

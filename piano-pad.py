@@ -59,6 +59,46 @@ EVIOCGRAB = 0x40044590                  # _IOW('E', 0x90, int)
 
 # DEFAULT_KEYMAP lives in pad_config.py so the web panel edits the same set.
 
+# Factory reset is a two-step confirm: pressing the reset key only *arms*
+# it (all keys flash red); typing the pad code again within the window
+# executes it.  Pure state machine, unit-tested without hardware.
+RESET_ARM_SECONDS = 15.0
+RESET_FLASH_RGB = [255, 0, 0]
+RESET_FLASH_OFF_RGB = [0, 0, 0]
+
+
+class ResetGate:
+    """One-shot timed gate for confirming a factory reset by PIN re-entry."""
+
+    def __init__(self, window=RESET_ARM_SECONDS):
+        self.window = float(window)
+        self.deadline = None
+        self.generation = 0
+
+    def begin(self, now):
+        """Arm (or, press again, disarm).  Returns True when now armed."""
+        if self.is_pending(now):
+            self.cancel()
+            return False
+        self.deadline = now + self.window
+        self.generation += 1
+        return True
+
+    def is_pending(self, now):
+        return self.deadline is not None and now < self.deadline
+
+    def confirm(self, now):
+        """Consume the gate: True only when armed and still in the window."""
+        if not self.is_pending(now):
+            self.deadline = None
+            return False
+        self.cancel()
+        return True
+
+    def cancel(self):
+        self.deadline = None
+        self.generation += 1
+
 
 # --------------------------------------------------------------------------- #
 def key_names():
@@ -249,7 +289,7 @@ ACTION_HANDLERS = {
         log("test chord")),
     "chime": None,       # filled in below
     "volume_switch": None,  # filled in below
-    "reset_defaults": None,  # filled in below
+    "reset_defaults": None,  # handled specially in daemon(): PIN-confirm gate
     "music_play": lambda: (api("/api/music", {"action": "play"}),
                            log("music play/pause")),
     "music_start": lambda: (api("/api/music", {"action": "start"}),
@@ -281,12 +321,15 @@ def action_volume_switch():
 ACTION_HANDLERS["volume_switch"] = action_volume_switch
 
 
-def action_reset_defaults():
-    api("/api/reset", {})
-    log("RESET: all settings restored to defaults, services restarting")
-
-
-ACTION_HANDLERS["reset_defaults"] = action_reset_defaults
+def execute_factory_reset():
+    """POST the factory reset.  Only called after PIN re-entry confirmation."""
+    try:
+        api("/api/reset", {})
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        log(f"RESET failed: {exc}")
+        return False
+    log("RESET confirmed: all settings restored to defaults, services restarting")
+    return True
 
 LAST_VOLUME = os.path.join(CONFIG_DIR, "last_volume")
 
@@ -468,6 +511,46 @@ def daemon():
     schedule_lights(True, "locked at startup")
     write_pad_status(True)
 
+    # Factory-reset confirm gate: press reset -> all keys flash red ->
+    # type the pad code again within RESET_ARM_SECONDS to execute.
+    reset_gate = ResetGate()
+
+    def _blink_reset(generation):
+        while reset_gate.generation == generation and \
+                reset_gate.is_pending(time.monotonic()):
+            try:
+                sayo_lights.apply(
+                    {i: list(RESET_FLASH_RGB)
+                     for i in range(sayo_lights.LED_COUNT)})
+                time.sleep(0.4)
+                if reset_gate.generation != generation or \
+                        not reset_gate.is_pending(time.monotonic()):
+                    break
+                sayo_lights.apply(
+                    {i: list(RESET_FLASH_OFF_RGB)
+                     for i in range(sayo_lights.LED_COUNT)})
+                time.sleep(0.4)
+            except (OSError, RuntimeError) as exc:
+                log(f"lights: reset flash failed ({exc})")
+                return
+        if reset_gate.generation == generation:
+            # window expired on its own: disarm and restore the lock scheme
+            reset_gate.cancel()
+            log("RESET confirmation timed out; cancelled")
+            schedule_lights(locked, "reset confirmation timed out")
+
+    def toggle_reset_pending():
+        now = time.monotonic()
+        if reset_gate.begin(now):
+            log(f"RESET armed: type the pad code within "
+                f"{RESET_ARM_SECONDS:.0f}s to confirm (press reset again to cancel)")
+            threading.Thread(target=_blink_reset,
+                             args=(reset_gate.generation,),
+                             daemon=True).start()
+        else:
+            log("RESET cancelled")
+            schedule_lights(locked, "reset cancelled")
+
     # Safety net: if a press ever clears a key's lamp at the firmware level,
     # put its colour back when the key is released.  (Records are normally
     # written with press-event submode "none" — see sayo_lights — so this
@@ -475,6 +558,8 @@ def daemon():
     last_restore = {}
 
     def restore_led_on_release(key):
+        if reset_gate.is_pending(time.monotonic()):
+            return          # flashing red for reset confirm; leave it alone
         led = KEY_TO_LED.get(key)
         if led is None:
             return
@@ -580,12 +665,17 @@ def daemon():
             if key in DIGIT_KEYS:
                 entered = (entered + DIGIT_KEYS[key])[-len(code):]
                 if entered == code:
-                    locked = not locked
                     entered = ""
-                    log("UNLOCKED" if not locked else "LOCKED")
-                    write_pad_status(locked)
-                    schedule_lights(locked,
-                                    "unlocked" if not locked else "locked")
+                    if reset_gate.confirm(time.monotonic()):
+                        # PIN re-entry after pressing reset: execute, don't lock
+                        if not execute_factory_reset():
+                            schedule_lights(locked, "reset failed")
+                    else:
+                        locked = not locked
+                        log("UNLOCKED" if not locked else "LOCKED")
+                        write_pad_status(locked)
+                        schedule_lights(locked,
+                                        "unlocked" if not locked else "locked")
                 continue
 
             act = keymap.get(key)
@@ -596,6 +686,14 @@ def daemon():
                 if stamp - last_locked_log >= 1.0:
                     last_locked_log = stamp
                     log(f"locked: ignoring {key} -> {act}")
+                continue
+            if act == "reset_defaults":
+                # Arm/disarm the factory reset; PIN re-entry executes it.
+                stamp = time.monotonic()
+                if stamp - last_action.get(key, 0) < 0.08:
+                    continue
+                last_action[key] = stamp
+                toggle_reset_pending()
                 continue
             handler = ACTION_HANDLERS.get(act)
             if handler is None:
