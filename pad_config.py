@@ -92,7 +92,7 @@ ACTIONS = {
     "panic": "All notes off",
     "chord": "Play test chord",
     "chime": "Toggle ready chime",
-    "volume_switch": "Switch pad volume keys: both / piano / music",
+    "volume_switch": "Switch pad volume keys: master / piano / music",
     "reset_defaults": "RESET all settings to defaults + restart",
     "music_play": "Music: play / pause",
     "music_start": "Music: restart track",

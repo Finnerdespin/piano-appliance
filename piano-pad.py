@@ -181,32 +181,37 @@ def write_pad_status(locked):
 
 
 def adjust_volume(delta):
-    """Pad +5%/−5% keys: steer piano and/or music volume per volume_mode.
+    """Pad +5%/−5% keys: exactly one volume per volume_mode.
 
-    Mode "both" (startup default) moves both volumes together; "piano" only
-    the sink volume; "music" only the music volume.  SWITCH cycles it.
+    "master" (startup default) moves the master sink volume; "piano" only
+    FluidSynth's stream volume; "music" only the music volume.  SWITCH
+    cycles master -> piano -> music.
     """
     state = api("/api/state")
     cfg = state.get("config", {})
     mode = cfg.get("volume_mode")
-    if mode not in ("both", "piano", "music"):
-        mode = "both"
-    parts = []
-    if mode in ("both", "piano"):
+    if mode not in ("master", "piano", "music"):
+        mode = "master"                    # also migrates the old "both"
+    if mode == "master":
+        volume = cfg.get("sink_volume", state.get("volume", 80))
+        target = max(0, min(100, int(volume) + delta))
+        api("/api/config", {"sink_volume": target})
+        part = f"master {volume}%->{target}%"
+    elif mode == "piano":
         # Piano volume is FluidSynth's own stream gain, NOT the master sink
         # (the sink would audibly move the music too).
         volume = cfg.get("piano_volume", 100)
         target = max(0, min(100, int(volume) + delta))
         api("/api/config", {"piano_volume": target})
-        parts.append(f"piano {volume}%->{target}%")
-    if mode in ("both", "music"):
+        part = f"piano {volume}%->{target}%"
+    else:                                  # music
         snap = api("/api/music")
         current = int(snap.get("volume", 100))
         target = max(0, min(100, current + delta))
         if target != current:
             api("/api/music", {"action": "volume", "value": target})
-        parts.append(f"music {current}%->{target}%")
-    log(f"volume ({mode}): " + ", ".join(parts))
+        part = f"music {current}%->{target}%"
+    log(f"volume ({mode}): {part}")
 
 
 def send_notes(notes, velocity=85, hold=0.9):

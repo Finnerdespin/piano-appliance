@@ -408,7 +408,7 @@ class VolumeModeTests(unittest.TestCase):
         self.assertEqual(self.web.api_volume_mode({"action": "switch"})["volume_mode"],
                          "music")
         self.assertEqual(self.web.api_volume_mode({"action": "switch"})["volume_mode"],
-                         "both")
+                         "master")
         with self.assertRaises(ValueError):
             self.web.api_volume_mode({"action": "spin"})
         with self.assertRaises(ValueError):
@@ -493,7 +493,7 @@ class VolumeModeTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(restarted, [True])
         cfg = web.load_config()
-        self.assertEqual(cfg["volume_mode"], "both")
+        self.assertEqual(cfg["volume_mode"], "master")
         self.assertEqual(cfg["display"], "song")
         self.assertEqual(cfg["sink_volume"], 80)
         self.assertTrue(cfg["chime"])

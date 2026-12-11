@@ -58,7 +58,7 @@ DEFAULTS = {
     "chime": True,
     "sink_volume": 80,
     "display": "song",        # A49 OLED: "song" (now playing) or "off"
-    "volume_mode": "both",    # pad +5%/−5% keys steer: "both" | "piano" | "music"
+    "volume_mode": "master",  # pad +5%/−5% keys steer: master | piano | music
     "music_volume": 100,      # persisted music (ffplay) volume %
     "piano_volume": 100,      # FluidSynth stream volume % (piano-only gain)
 }
@@ -97,6 +97,9 @@ def load_config():
         pass
     except (OSError, ValueError):
         pass
+    # migrate the pre-master mode name
+    if cfg.get("volume_mode") not in ("master", "piano", "music"):
+        cfg["volume_mode"] = "master"
     return cfg
 
 
@@ -313,8 +316,8 @@ def api_config(body):
         changed = True
 
     if "volume_mode" in body:
-        if str(body["volume_mode"]) not in ("both", "piano", "music"):
-            raise ValueError('volume_mode must be "both", "piano" or "music"')
+        if str(body["volume_mode"]) not in ("master", "piano", "music"):
+            raise ValueError('volume_mode must be "master", "piano" or "music"')
         cfg["volume_mode"] = str(body["volume_mode"])
         changed = True
 
@@ -453,8 +456,8 @@ def api_volume_mode(body):
     if str(body.get("action", "")) != "switch":
         raise ValueError('action must be "switch"')
     cfg = load_config()
-    order = ["both", "piano", "music"]
-    current = cfg.get("volume_mode") if cfg.get("volume_mode") in order else "both"
+    order = ["master", "piano", "music"]
+    current = cfg.get("volume_mode") if cfg.get("volume_mode") in order else "master"
     cfg["volume_mode"] = order[(order.index(current) + 1) % len(order)]
     save_config(cfg)
     return {"ok": True, "volume_mode": cfg["volume_mode"]}
@@ -790,7 +793,7 @@ def api_health():
         "pad_connected": node is not None,
         "pad_node": node,
         "pad_locked": (load_pad_status() or {}).get("locked"),
-        "volume_mode": cfg.get("volume_mode", "both"),
+        "volume_mode": cfg.get("volume_mode", "master"),
         "pad_code_custom": os.path.exists(PAD_CODE_PATH),
         "web_pin_set": web_pin_set(),
         "lights_saved": bool(sayo_lights.load_saved()),
@@ -1217,7 +1220,7 @@ PAGE = r"""<!doctype html>
     <div class="row" style="margin-top:12px">
       <label class="hint" style="margin:0">Pad +5%/−5% keys steer</label>
       <select id="volume-mode" onchange="saveVolumeMode()">
-        <option value="both">Both volumes</option>
+        <option value="master">Master volume (everything)</option>
         <option value="piano">Piano volume only</option>
         <option value="music">Music volume only</option>
       </select>
@@ -1331,7 +1334,7 @@ async function refreshAll() {
     const dm = $('display-mode');
     if (dm && document.activeElement !== dm) dm.value = s.config.display || 'song';
     const km = $('volume-mode');
-    if (km && document.activeElement !== km) km.value = s.config.volume_mode || 'both';
+    if (km && document.activeElement !== km) km.value = s.config.volume_mode || 'master';
     $('log').textContent = (s.log || []).join('\n');
     $('log').scrollTop = $('log').scrollHeight;
   } catch (e) { /* keep last state */ }

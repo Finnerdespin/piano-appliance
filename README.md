@@ -268,15 +268,14 @@ transport on digits 4/5/6 with hold-4 for previous; that has moved to row 2.)
 
 ### Pad volume keys and SWITCH
 
-The pad's `+5%`/`−5%` keys (positions 1–2, `s`/`i`) steer volume according to
-the volume mode: **SWITCH** (position 3, `u`) cycles it —
-`both → piano → music → both` (startup default `both`). In `both` mode one
-press moves *both* volumes together by 5%; in `piano`/`music` mode only that
-volume. The mode is stored in `config.json` (`volume_mode`), can be set from
-the panel's System card, and is shown on the A49 display as a transient
-`VOLUME / PIANO|MUSIC|BOTH` overlay when SWITCH is pressed. "Piano volume"
-is FluidSynth's own stream volume and "music volume" is ffplay's stream
-volume, so each mode really only moves the named source; the panel's
+The pad's `+5%`/`−5%` keys (positions 1–2, `i`/`s`) steer exactly one volume
+according to the volume mode: **SWITCH** (position 3, `u`) cycles it —
+`master → piano → music → master` (startup default `master`). `master`
+moves the master sink volume (everything); `piano` only FluidSynth's stream
+volume; `music` only ffplay's stream volume. The mode is stored in
+`config.json` (`volume_mode`), can be set from the panel's System card, and
+is shown on the A49 display as a transient
+`VOLUME / MASTER|PIANO|MUSIC` overlay when SWITCH is pressed. The panel's
 headphone slider remains the master sink for everything.
 
 The A49's own knobs are *not* volume controls: every MIDI message from the
