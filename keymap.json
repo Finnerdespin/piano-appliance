@@ -3,11 +3,11 @@
   "KEY_3": "restart",
   "KEY_4": "reset_defaults",
   "KEY_B": "music_play",
-  "KEY_I": "volume_down",
+  "KEY_I": "volume_up",
   "KEY_KPSLASH": "music_start",
   "KEY_KPPLUS": "toggle",
   "KEY_R": "mute",
-  "KEY_S": "volume_up",
+  "KEY_S": "volume_down",
   "KEY_U": "volume_switch",
   "KEY_X": "music_next"
 }

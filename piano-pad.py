@@ -193,9 +193,11 @@ def adjust_volume(delta):
         mode = "both"
     parts = []
     if mode in ("both", "piano"):
-        volume = cfg.get("sink_volume", state.get("volume", 80))
+        # Piano volume is FluidSynth's own stream gain, NOT the master sink
+        # (the sink would audibly move the music too).
+        volume = cfg.get("piano_volume", 100)
         target = max(0, min(100, int(volume) + delta))
-        api("/api/config", {"sink_volume": target})
+        api("/api/config", {"piano_volume": target})
         parts.append(f"piano {volume}%->{target}%")
     if mode in ("both", "music"):
         snap = api("/api/music")

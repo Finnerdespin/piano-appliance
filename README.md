@@ -182,7 +182,7 @@ Default bindings (`keymap.json`):
 
 | Key | Action | Key | Action |
 | --- | --- | --- | --- |
-| `s` | piano volume +5% | `i` | piano volume −5% |
+| `s` | piano volume −5% | `i` | piano volume +5% |
 | `u` | SWITCH volume mode | `r` | mute |
 | `>` | previous track | `/` | restart track |
 | `b` | music play/pause | `x` | next track |
@@ -274,7 +274,10 @@ the volume mode: **SWITCH** (position 3, `u`) cycles it —
 press moves *both* volumes together by 5%; in `piano`/`music` mode only that
 volume. The mode is stored in `config.json` (`volume_mode`), can be set from
 the panel's System card, and is shown on the A49 display as a transient
-`VOLUME / PIANO|MUSIC|BOTH` overlay when SWITCH is pressed.
+`VOLUME / PIANO|MUSIC|BOTH` overlay when SWITCH is pressed. "Piano volume"
+is FluidSynth's own stream volume and "music volume" is ffplay's stream
+volume, so each mode really only moves the named source; the panel's
+headphone slider remains the master sink for everything.
 
 The A49's own knobs are *not* volume controls: every MIDI message from the
 keyboard — knobs included — passes through to FluidSynth unchanged.

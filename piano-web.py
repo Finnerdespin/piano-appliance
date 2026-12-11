@@ -60,6 +60,7 @@ DEFAULTS = {
     "display": "song",        # A49 OLED: "song" (now playing) or "off"
     "volume_mode": "both",    # pad +5%/−5% keys steer: "both" | "piano" | "music"
     "music_volume": 100,      # persisted music (ffplay) volume %
+    "piano_volume": 100,      # FluidSynth stream volume % (piano-only gain)
 }
 
 os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
@@ -263,9 +264,36 @@ def api_service(action):
     return {"ok": rc == 0, "message": (out or err).strip() or action}
 
 
+def _set_fluidsynth_volume(pct):
+    """Set only FluidSynth's own stream volume (music stream unaffected).
+
+    Returns True when a FluidSynth sink-input was found and set.  This is
+    what the pad's piano volume steers — deliberately NOT the master sink,
+    which would audibly move the music too.
+    """
+    try:
+        rc, out, _ = run(["pactl", "-f", "json", "list", "sink-inputs"], timeout=3)
+        if rc != 0:
+            return False
+        for entry in json.loads(out or "[]"):
+            props = entry.get("properties") or {}
+            ident = (str(props.get("media.name", "")) + " " +
+                     str(props.get("node.name", "")) + " " +
+                     str(props.get("application.name", ""))).lower()
+            if "fluidsynth" in ident and entry.get("index") is not None:
+                rc2, _, _ = run(
+                    ["pactl", "set-sink-input-volume", str(entry["index"]),
+                     f"{int(pct)}%"], timeout=3)
+                return rc2 == 0
+    except Exception:                    # noqa: BLE001 - stream may be absent
+        return False
+    return False
+
+
 def api_config(body):
     cfg = load_config()
     changed = False
+    piano_volume_applied = False
 
     if "gain" in body:
         gain = float(body["gain"])
@@ -298,6 +326,15 @@ def api_config(body):
         run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{vol}%"])
         changed = True
 
+    if "piano_volume" in body:
+        vol = int(body["piano_volume"])
+        if not 0 <= vol <= 100:
+            raise ValueError("volume must be 0..100")
+        cfg["piano_volume"] = vol
+        applied = _set_fluidsynth_volume(vol)
+        piano_volume_applied = applied
+        changed = True
+
     if "soundfont" in body:
         path = safe_soundfont_path(str(body["soundfont"]))
         if not path:
@@ -313,7 +350,8 @@ def api_config(body):
     if restart:
         userctl("restart", SERVICE, timeout=90)
 
-    return {"ok": True, "config": cfg, "restarted": restart}
+    return {"ok": True, "config": cfg, "restarted": restart,
+            "piano_volume_applied": piano_volume_applied}
 
 
 def api_midi(body):

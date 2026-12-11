@@ -382,6 +382,7 @@ def main(argv):
             # ---- change detection for transient overlays ----
             current = {
                 "volume": cfg.get("sink_volume"),
+                "piano_volume": cfg.get("piano_volume"),
                 "mute": bool(state.get("mute")) if state else None,
                 "music_volume": snap.get("volume"),
                 "soundfont": state.get("soundfont_name") or cfg.get("soundfont"),
@@ -403,6 +404,9 @@ def main(argv):
                         current["soundfont"]:
                     sf = os.path.basename(str(current["soundfont"]))
                     new_overlay = ("SOUNDFONT", os.path.splitext(sf)[0])
+                elif current["piano_volume"] != baseline["piano_volume"] and \
+                        current["piano_volume"] is not None:
+                    new_overlay = ("PIANO VOL", f'{current["piano_volume"]}%')
                 elif current["volume"] != baseline["volume"] and \
                         current["volume"] is not None:
                     new_overlay = ("VOLUME", "MUTED" if current["mute"]

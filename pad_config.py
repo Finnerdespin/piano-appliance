@@ -61,8 +61,8 @@ MAPPABLE_KEYS = [p["key"] for p in POSITIONS if not p["fixed"]]
 
 DEFAULT_KEYMAP = {
     # row 1:  s  i  u  r
-    "KEY_S": "volume_up",
-    "KEY_I": "volume_down",
+    "KEY_S": "volume_down",
+    "KEY_I": "volume_up",
     "KEY_U": "volume_switch",
     "KEY_R": "mute",
     # row 2:  >  /  b  x   (music transport)

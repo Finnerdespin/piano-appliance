@@ -434,6 +434,22 @@ class VolumeModeTests(unittest.TestCase):
         web.api_music({"action": "volume", "value": 80})
         self.assertEqual(web.load_config()["music_volume"], 80)
 
+    def test_api_config_piano_volume_persists_separately(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        web = self.web
+        old_path, old_dir = web.CONFIG_PATH, web.CONFIG_DIR
+        web.CONFIG_PATH = os.path.join(tmp.name, "config.json")
+        web.CONFIG_DIR = tmp.name
+        self.addCleanup(setattr, web, "CONFIG_PATH", old_path)
+        self.addCleanup(setattr, web, "CONFIG_DIR", old_dir)
+        result = web.api_config({"piano_volume": 55})
+        self.assertEqual(web.load_config()["piano_volume"], 55)
+        self.assertEqual(web.load_config()["sink_volume"], 80)  # master untouched
+        self.assertIn("piano_volume_applied", result)
+        with self.assertRaises(ValueError):
+            web.api_config({"piano_volume": 101})
+
     def test_reset_defaults_restores_everything(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

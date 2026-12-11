@@ -146,6 +146,37 @@ def resolve_soundfont(cfg):
     return path
 
 
+def _apply_piano_volume_on_start(cfg):
+    """Re-apply the configured FluidSynth stream volume after (re)start."""
+    try:
+        pct = int(cfg.get("piano_volume", 100))
+    except (TypeError, ValueError):
+        pct = 100
+    pct = max(0, min(100, pct))
+    # FluidSynth's PipeWire stream can take a few seconds to appear after
+    # the synth starts; retry until it does (or ~20 s pass).
+    for _attempt in range(10):
+        time.sleep(2)
+        try:
+            out = subprocess.run(
+                ["pactl", "-f", "json", "list", "sink-inputs"],
+                capture_output=True, text=True, timeout=5).stdout
+            for entry in json.loads(out or "[]"):
+                props = entry.get("properties") or {}
+                ident = (str(props.get("media.name", "")) + " " +
+                         str(props.get("node.name", ""))).lower()
+                if "fluidsynth" in ident and entry.get("index") is not None:
+                    subprocess.run(
+                        ["pactl", "set-sink-input-volume",
+                         str(entry["index"]), f"{pct}%"],
+                        capture_output=True, timeout=3)
+                    log.info("piano stream volume -> %d%%", pct)
+                    return
+        except Exception as exc:            # noqa: BLE001
+            log.warning("could not apply piano volume on start: %s", exc)
+            return
+
+
 def main():
     cfg = load_config()
     prepare_audio(cfg.get("sink_volume", DEFAULTS["sink_volume"]))
@@ -172,6 +203,8 @@ def main():
     )
     log.info("fluidsynth pid=%d gain=%.2f soundfont=%s",
              fluidsynth.pid, gain, soundfont)
+    threading.Thread(target=_apply_piano_volume_on_start, args=(cfg,),
+                     daemon=True).start()
 
     out = None
     inp = None
