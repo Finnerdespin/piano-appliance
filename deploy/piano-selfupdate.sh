@@ -45,6 +45,28 @@ log() { echo "[$(date '+%F %T')] $*"; }
 
 log "self-update started (user=$APP_USER, repo=$REPO)"
 
+# Best-effort WiFi join (Enter key / panel does the same from the pad):
+# use the saved NetworkManager profile when there is one, otherwise try
+# an open-network connect.  A secured network without a profile/password
+# simply fails here and the git fetch below will fail the same way it
+# would have anyway.  Runs BEFORE the fetch so a freshly joined network
+# is usable for the update.
+WIFI_SSID="${PIANO_WIFI_SSID:-Hackernet}"
+if command -v nmcli >/dev/null 2>&1; then
+  ACTIVE_SSID="$(nmcli -t -f ACTIVE,SSID dev wifi 2>/dev/null | awk -F: '$1=="yes"{print $2; exit}')"
+  if [[ "$ACTIVE_SSID" == "$WIFI_SSID" ]]; then
+    log "wifi: already connected to $WIFI_SSID"
+  elif nmcli -t -f NAME connection show 2>/dev/null | grep -Fxq "$WIFI_SSID"; then
+    log "wifi: connecting to saved profile $WIFI_SSID"
+    timeout 30 nmcli --wait 25 connection up id "$WIFI_SSID" || log "wifi: connect to $WIFI_SSID failed"
+  else
+    log "wifi: no saved profile for $WIFI_SSID; trying open connect"
+    timeout 35 nmcli --wait 25 device wifi connect "$WIFI_SSID" || log "wifi: connect to $WIFI_SSID failed"
+  fi
+else
+  log "wifi: nmcli not found; skipping $WIFI_SSID"
+fi
+
 exec 9>/run/lock/piano-selfupdate.lock
 if ! flock -n 9; then
   log "another self-update is already running; exiting"

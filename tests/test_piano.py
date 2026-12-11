@@ -618,6 +618,15 @@ class ResetGateTests(unittest.TestCase):
         self.assertEqual(self.pad.RESET_FLASH_RGB, [255, 0, 0])
         self.assertEqual(self.pad.RESET_FLASH_OFF_RGB, [0, 0, 0])
 
+    def test_wifi_choice_logic(self):
+        choose = self.pad.choose_wifi_command
+        self.assertEqual(self.pad.WIFI_SSID, "Hackernet")
+        self.assertIsNone(choose("Hackernet", ["Hackernet"], "Hackernet"))
+        self.assertEqual(choose("Hackernet", ["Hackernet", "Home"], "Home"),
+                         ["connection", "up", "id", "Hackernet"])
+        self.assertEqual(choose("Hackernet", ["Home"], "Home"),
+                         ["device", "wifi", "connect", "Hackernet"])
+
 
 class BackupTests(unittest.TestCase):
     @classmethod

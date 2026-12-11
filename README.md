@@ -271,7 +271,12 @@ again turns everything back on, resumes the music if it was playing, and
 restores the lock-appropriate lighting. While off, all other pad actions
 are ignored. The panel's System card has the same toggle.
 
-Waking up **also checks git for updates**: the pad triggers the root
+Waking up **also checks git for updates** and every Enter press tries to
+join the `Hackernet` WiFi network (saved NetworkManager profile if one
+exists, otherwise an open-network connect attempt; a secured network with
+no profile/password cannot be joined automatically). The self-update
+helper retries that join before its git fetch, so a freshly joined
+network is used for the update. The pad triggers the root
 self-update helper (`/usr/local/bin/piano-selfupdate`, narrowly sudoers-
 allowed), which re-launches detached, fast-forwards the
 `~/piano-appliance` clone, byte-compiles, reinstalls scripts/units/udev

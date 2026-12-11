@@ -375,6 +375,56 @@ def action_playlist_digit(digit):
 SELFUPDATE_PATH = os.environ.get("PIANO_SELFUPDATE",
                                  "/usr/local/bin/piano-selfupdate")
 
+# WiFi network the Enter/power key tries to join on every press (e.g. when
+# the Pi is moved to another place).  An existing NetworkManager profile
+# is used when present; otherwise an open-network connect is attempted.
+WIFI_SSID = os.environ.get("PIANO_WIFI_SSID", "Hackernet").strip()
+
+
+def _nmcli_lines(args):
+    try:
+        out = subprocess.run(["nmcli", *args], capture_output=True,
+                             text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [line.strip() for line in (out.stdout or "").splitlines()
+            if line.strip()]
+
+
+def choose_wifi_command(ssid, profiles, active_ssid):
+    """argv to join `ssid`, or None when already connected / no nmcli path."""
+    if active_ssid == ssid:
+        return None
+    if ssid in profiles:
+        return ["connection", "up", "id", ssid]
+    return ["device", "wifi", "connect", ssid]
+
+
+def try_wifi_connect(ssid=WIFI_SSID):
+    """Best-effort background join of WIFI_SSID (runs on its own thread)."""
+    active = None
+    for line in _nmcli_lines(["-t", "-f", "ACTIVE,SSID", "dev", "wifi"]):
+        flag, _, name = line.partition(":")
+        if flag == "yes":
+            active = name
+    profiles = _nmcli_lines(["-t", "-f", "NAME", "connection", "show"])
+    cmd = choose_wifi_command(ssid, profiles, active)
+    if cmd is None:
+        log(f"wifi: already connected to {ssid}")
+        return
+    try:
+        proc = subprocess.run(["nmcli", "--wait", "25", *cmd],
+                              capture_output=True, text=True, timeout=35)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log(f"wifi: connect to {ssid} failed ({exc})")
+        return
+    if proc.returncode == 0:
+        log(f"wifi: connected to {ssid}")
+    else:
+        detail = ((proc.stdout or "") + (proc.stderr or "")).strip().splitlines()
+        log(f"wifi: could not connect to {ssid}"
+            + (f" ({detail[-1]})" if detail else ""))
+
 
 def spawn_selfupdate():
     """Kick the Pi's git self-update (detached; helper re-launches itself
@@ -803,6 +853,8 @@ def daemon():
                     continue
                 last_action[key] = stamp
                 was_off = power_off
+                # Every Enter press also tries to (re)join the WiFi network.
+                threading.Thread(target=try_wifi_connect, daemon=True).start()
                 try:
                     result = api("/api/power", {"action": "toggle"})
                 except (urllib.error.URLError, OSError, ValueError) as exc:
