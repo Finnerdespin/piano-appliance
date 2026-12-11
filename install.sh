@@ -42,9 +42,11 @@ install -d "$BIN_DIR" "$CONFIG_DIR" "$PAD_CONFIG_DIR" "$MUSIC_DIR" "$SYSTEMD_USE
 install -m 755 "$REPO_DIR/piano.py"      "$BIN_DIR/piano.py"
 install -m 755 "$REPO_DIR/piano-web.py"  "$BIN_DIR/piano-web.py"
 install -m 755 "$REPO_DIR/piano-pad.py"  "$BIN_DIR/piano-pad.py"
+install -m 755 "$REPO_DIR/a49_display.py" "$BIN_DIR/a49_display.py"
 install -m 644 "$REPO_DIR/music_player.py" "$BIN_DIR/music_player.py"
 install -m 644 "$REPO_DIR/pad_config.py"   "$BIN_DIR/pad_config.py"
 install -m 644 "$REPO_DIR/sayo_lights.py"  "$BIN_DIR/sayo_lights.py"
+install -m 644 "$REPO_DIR/a49_font.py"     "$BIN_DIR/a49_font.py"
 
 # Keep local edits: only seed the sample files when they do not exist yet.
 [ -f "$CONFIG_DIR/config.json" ] || install -m 644 "$REPO_DIR/config.example.json" "$CONFIG_DIR/config.json"
@@ -53,6 +55,7 @@ install -m 644 "$REPO_DIR/sayo_lights.py"  "$BIN_DIR/sayo_lights.py"
 echo "==> Installing user services"
 sed -e "s#/home/finn#$HOME_DIR#g" "$REPO_DIR/deploy/piano.service"     > "$SYSTEMD_USER/piano.service"
 sed -e "s#/home/finn#$HOME_DIR#g" "$REPO_DIR/deploy/piano-pad.service" > "$SYSTEMD_USER/piano-pad.service"
+sed -e "s#/home/finn#$HOME_DIR#g" "$REPO_DIR/deploy/piano-display.service" > "$SYSTEMD_USER/piano-display.service"
 
 echo "==> Installing web panel (system service on port 80)"
 sed -e "s#User=finn#User=$USER_NAME#" \
@@ -61,9 +64,11 @@ sed -e "s#User=finn#User=$USER_NAME#" \
     -e "s#/home/finn#$HOME_DIR#g" \
     "$REPO_DIR/deploy/piano-web.service" | sudo tee /etc/systemd/system/piano-web.service >/dev/null
 
-echo "==> Installing udev rule for the SayoDevice Numpad MQ"
+echo "==> Installing udev rules for the SayoDevice Numpad MQ and the A49 display"
 sed -e "s#GROUP=\"finn\"#GROUP=\"$USER_NAME\"#g" \
     "$REPO_DIR/deploy/60-sayo-numpad.rules" | sudo tee /etc/udev/rules.d/60-sayo-numpad.rules >/dev/null
+sed -e "s#GROUP=\"finn\"#GROUP=\"$USER_NAME\"#g" \
+    "$REPO_DIR/deploy/29-komplete-kontrol.rules" | sudo tee /etc/udev/rules.d/29-komplete-kontrol.rules >/dev/null
 sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=input --action=change
 sudo udevadm trigger --subsystem-match=hidraw --action=change
@@ -78,6 +83,7 @@ echo "==> Enabling services"
 systemctl --user daemon-reload
 systemctl --user enable --now piano.service
 systemctl --user enable --now piano-pad.service
+systemctl --user enable --now piano-display.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now piano-web.service
 

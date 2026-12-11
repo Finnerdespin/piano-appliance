@@ -22,6 +22,7 @@ sys.path.insert(0, REPO)
 import music_player  # noqa: E402
 import pad_config  # noqa: E402
 import sayo_lights  # noqa: E402
+import a49_display  # noqa: E402
 
 
 class FakeProc:
@@ -263,6 +264,48 @@ class WebPinTests(unittest.TestCase):
         os.environ["PIANO_WEB_PIN"] = "4321"
         with self.assertRaises(ValueError):
             self.web.api_web_pin({"reset": True})
+
+
+class A49DisplayTests(unittest.TestCase):
+    def test_fix_text_folds_accents_and_case(self):
+        self.assertEqual(a49_display.fix_text("Café del Mar ’99"),
+                         "CAFE DEL MAR '99")
+
+    def test_wrap_respects_line_width(self):
+        lines = a49_display.wrap("a very long song title that keeps going and going")
+        self.assertTrue(all(len(line) <= 21 for line in lines))
+        self.assertEqual(lines[0], "A VERY LONG SONG")
+        # overlong single word is hard-split
+        lines = a49_display.wrap("x" * 30)
+        self.assertEqual([len(line) for line in lines], [21, 9])
+
+    def test_render_snapshot_has_title_and_status(self):
+        snap = {"name": "My Song.mp3", "current": 2, "playing": True,
+                "tracks": [{}, {}, {}]}
+        frame = a49_display.render_snapshot(snap)
+        self.assertEqual(len(frame), 512)
+        self.assertTrue(any(frame))
+        # different states render differently
+        other = a49_display.render_snapshot(
+            {"name": "Other.mp3", "current": 0, "playing": False, "paused": True,
+             "tracks": [{}]})
+        self.assertNotEqual(frame, other)
+        self.assertEqual(a49_display.render_snapshot(None),
+                         a49_display.render_snapshot({}))
+
+    def test_frame_reports_framing_and_inversion(self):
+        frame = bytes([0xFF] * 512)          # natural "all lit"
+        reports = a49_display.frame_reports(frame)
+        self.assertEqual(len(reports), 2)
+        for i, report in enumerate(reports):
+            self.assertEqual(len(report), 265)
+            self.assertEqual(report[0], 0xE0)
+            self.assertEqual(report[3], [0, 2][i])
+            self.assertEqual(list(report[4:9]), [0x00, 0x80, 0x00, 0x02, 0x00])
+            # panel is inverted: lit pixels are clear bits on the wire
+            self.assertEqual(set(report[9:]), {0x00})
+        dark = a49_display.frame_reports(bytes(512))
+        self.assertEqual(set(dark[0][9:]), {0xFF})
 
 
 class BackupTests(unittest.TestCase):

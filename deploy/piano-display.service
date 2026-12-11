@@ -1,0 +1,14 @@
+[Unit]
+Description=Komplete Kontrol A49 song display
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=PIANO_URL=http://127.0.0.1
+ExecStart=/home/finn/.local/bin/a49_display.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

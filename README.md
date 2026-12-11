@@ -60,6 +60,8 @@ and the external `fluidsynth` / `ffmpeg` binaries.
 | `piano-pad.py` | Reads the numpad via `evdev`, handles the PIN gate and calls the API. User unit `piano-pad.service`. |
 | `pad_config.py` | Shared numpad layout, action list, defaults and config paths, imported by both the daemon and the panel. |
 | `sayo_lights.py` | Per-key RGB lighting over the vendor HID interface (cmd 16, RAM only, no flash writes). |
+| `a49_display.py` | Shows the currently playing song on the Komplete Kontrol A49's OLED (128×32 over HID, protocol per kontrol-rs). User unit `piano-display.service`. |
+| `a49_font.py` | 5×7 font data for the A49 display. |
 | `keymap.json` | Numpad key → action map (seed file; runtime copy in `~/.config/piano-pad/`). |
 | `deploy/` | systemd units and the udev rule. |
 | `install.sh` | Installs packages, scripts, units and udev rule. |
@@ -265,6 +267,32 @@ The tap/hold split is decided on key release: `piano-pad.py` remembers when 4
 went down and, if it is still down after `HOLD_SECONDS` (0.6 s), sends `prev`
 instead of `start`. Holding a key while the pad is locked does nothing.
 
+### A49 display (now playing)
+
+`piano-display.service` polls `/api/music` once a second and renders the
+current track on the keyboard's own OLED (128×32, 1 bpp, over the HID
+interface — report `0xe0`, panel-inverted; framing per kontrol-rs). The title
+is shown in a 5×7 font, wrapped over up to three lines (21 chars each), with
+`position/total` and `PLAYING`/`PAUSED`/`STOPPED` on the last line, e.g.:
+
+```
+A THOUSAND YEARS -
+CINEMATIC VERSION
+1/100 PLAYING
+```
+
+Accents and curly quotes are folded to ASCII (the font is upper-case only).
+With nothing selected the display reads `NO SONG` / `PIANO READY`.
+
+At startup the daemon sends MIDI mode (`a0 07 00`, so the knobs keep sending
+CC) and then disables the keyboard's own display logic (`a0 03 04`); on exit
+it sends MIDI mode again, handing the display back to the keyboard. If the
+daemon is killed hard (`SIGKILL`) the display stays in host mode until the
+daemon restarts or the keyboard is replugged. The udev rule
+`29-komplete-kontrol.rules` grants the user access to `/dev/hidraw*` for
+`17cc:1740`. A font-table credit: glyph shapes come from kontrol-rs
+(`src/font.rs`, public-domain 5×7 patterns).
+
 ## Configuration
 
 `~/.config/piano/config.json`:
@@ -285,9 +313,9 @@ uploaded from the panel.
 ## Troubleshooting
 
 ```bash
-systemctl --user status piano.service piano-pad.service
+systemctl --user status piano.service piano-pad.service piano-display.service
 systemctl status piano-web.service
-journalctl --user -u piano -u piano-pad -n 50
+journalctl --user -u piano -u piano-pad -u piano-display -n 50
 tail -f ~/.local/state/piano-fluidsynth.log
 ```
 
@@ -305,6 +333,13 @@ tail -f ~/.local/state/piano-fluidsynth.log
   the pad loses power. The pad daemon re-applies the current scheme (locked
   red, or your saved colours after unlock) on every (re)attach, so a replug
   heals itself; if the daemon is down, *Re-apply saved* in the panel works too.
+- **A49 display blank or stale.** Check `systemctl --user status piano-display`
+  and its journal (`now showing: …` lines). The daemon needs read/write access
+  to the A49's hidraw node: `/etc/udev/rules.d/29-komplete-kontrol.rules` should
+  make it group `finn` mode `0660`; re-apply with `sudo udevadm trigger
+  --subsystem-match=hidraw --action=change` and replug if it is still root-only.
+  If the daemon was killed with `SIGKILL`, the keyboard stays in host-display
+  mode until the daemon restarts (it re-sends the takeover) or you replug.
 - **Panel changes return 401.** A panel PIN is set. Click *Enter PIN…* in the
   Numpad card (or send `X-Piano-Pin` / HTTP Basic with the PIN as password).
   To disable it, use *Disable* next to the panel-PIN field — unless it comes

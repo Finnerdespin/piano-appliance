@@ -1,0 +1,3 @@
+# Native Instruments Komplete Kontrol A49 - let the desktop user drive the
+# keyboard's HID interface (the display) from a49_display.py.
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="17cc", ATTRS{idProduct}=="1740", GROUP="finn", MODE="0660"
