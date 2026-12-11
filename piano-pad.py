@@ -27,8 +27,12 @@ from pad_config import (
     DEFAULT_CODE,
     DEFAULT_KEYMAP,
     KEYMAP_PATH,
+    POSITIONS,
 )
 import sayo_lights
+
+# Physical key name -> LED index (position 1 is LED 0).
+KEY_TO_LED = {p["key"]: p["pos"] - 1 for p in POSITIONS}
 
 PIANO_URL = os.environ.get("PIANO_URL", "http://piano.local")
 DEVICE_MATCH = os.environ.get("PIANO_PAD_MATCH", "SayoDevice Numpad")
@@ -406,6 +410,35 @@ def daemon():
         threading.Thread(target=work, daemon=True).start()
 
     schedule_lights(True, "locked at startup")
+
+    # Safety net: if a press ever clears a key's lamp at the firmware level,
+    # put its colour back when the key is released.  (Records are normally
+    # written with press-event submode "none" — see sayo_lights — so this
+    # should rarely do anything visible.)
+    last_restore = {}
+
+    def restore_led_on_release(key):
+        led = KEY_TO_LED.get(key)
+        if led is None:
+            return
+        if locked:
+            rgb = list(sayo_lights.LOCKED_RGB)
+        else:
+            rgb = sayo_lights.load_saved().get(led)
+            if rgb is None:
+                return
+        stamp = time.monotonic()
+        if stamp - last_restore.get(led, 0.0) < 0.3:
+            return
+        last_restore[led] = stamp
+
+        def work():
+            try:
+                sayo_lights.apply({led: rgb})
+            except (OSError, RuntimeError) as exc:
+                log(f"lights: restore led {led} failed ({exc})")
+
+        threading.Thread(target=work, daemon=True).start()
     fds = {}
     seen = set()
     last_action = {}
@@ -497,6 +530,7 @@ def daemon():
                                  if MUSIC_KEYS[key] == "play"
                                  else f"music {MUSIC_KEYS[key]}")
                         send_music(key, MUSIC_KEYS[key], label)
+                restore_led_on_release(key)
                 continue
 
             if key not in seen:

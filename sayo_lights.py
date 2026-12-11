@@ -28,10 +28,24 @@ from pad_config import CONFIG_DIR, LIGHTS_PATH
 _LOCK = threading.Lock()
 
 # Starting record for an LED that cannot be read: static, fixed colour.
+# values[2] is the press event submode (vendor table: 0 = none,
+# 1 = on-at-press/off-at-release, 2 = off-at-press/on-at-release); the
+# factory value 1 makes a press clear/mask the lamp, so we write 0.
 _TEMPLATE = {
     "action": 0,
-    "values": [0, 0, 1, 255, 255, 255, 100, 100, 1],
+    "values": [0, 0, 0, 255, 255, 255, 100, 100, 1],
 }
+
+
+def record_for_rgb(record, rgb):
+    """Copy of a lighting record forced to a static colour with no press event."""
+    out = {"action": 0, "values": list(record["values"])}
+    if out["values"]:
+        out["values"][0] = 0          # fixed colour (not palette/random)
+    if len(out["values"]) > 2:
+        out["values"][2] = 0          # press event submode: none
+    out["values"][3:6] = clamp_rgb(rgb)
+    return out
 
 
 def _uevent_field(path, key):
@@ -175,9 +189,7 @@ def apply(colors):
                 if record is None:
                     record = {"action": _TEMPLATE["action"],
                               "values": list(_TEMPLATE["values"])}
-                record["action"] = 0
-                record["values"][0] = 0
-                record["values"][3:6] = wanted[index]
+                record = record_for_rgb(record, wanted[index])
                 if _write_led(fd, index, record):
                     written += 1
             return written

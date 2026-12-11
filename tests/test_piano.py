@@ -163,6 +163,17 @@ class SayoLightsTests(unittest.TestCase):
         self.assertGreater(r, 0)
         self.assertEqual((g, b), (0, 0))
 
+    def test_record_for_rgb_clears_press_event(self):
+        # Factory records carry press-event submode 1 (values[2]); a press
+        # then clears/masks the lamp.  Applied colours must use submode 0.
+        record = {"action": 0, "values": [0, 0, 1, 10, 20, 30, 100, 100, 1]}
+        out = sayo_lights.record_for_rgb(record, [72, 0, 0])
+        self.assertEqual(out["action"], 0)
+        self.assertEqual(out["values"][2], 0)
+        self.assertEqual(out["values"][3:6], [72, 0, 0])
+        self.assertEqual(out["values"][6:], [100, 100, 1])   # untouched rest
+        self.assertEqual(record["values"][2], 1)             # input unchanged
+
 
 class PadConfigTests(unittest.TestCase):
     def test_layout_counts(self):
