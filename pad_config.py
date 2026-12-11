@@ -63,7 +63,7 @@ DEFAULT_KEYMAP = {
     # row 1:  s  i  u  r
     "KEY_S": "volume_up",
     "KEY_I": "volume_down",
-    "KEY_U": "knob_switch",
+    "KEY_U": "volume_switch",
     "KEY_R": "mute",
     # row 2:  >  /  b  x   (music transport)
     "KEY_102ND": "music_prev",
@@ -92,7 +92,7 @@ ACTIONS = {
     "panic": "All notes off",
     "chord": "Play test chord",
     "chime": "Toggle ready chime",
-    "knob_switch": "Cycle knobs: both / piano / music volume",
+    "volume_switch": "Switch pad volume keys: both / piano / music",
     "reset_defaults": "RESET all settings to defaults + restart",
     "music_play": "Music: play / pause",
     "music_start": "Music: restart track",

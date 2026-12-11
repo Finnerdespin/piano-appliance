@@ -58,7 +58,7 @@ DEFAULTS = {
     "chime": True,
     "sink_volume": 80,
     "display": "song",        # A49 OLED: "song" (now playing) or "off"
-    "knob_mode": "both",      # A49 knobs 1/2 steer: "both" | "piano" | "music"
+    "volume_mode": "both",    # pad +5%/−5% keys steer: "both" | "piano" | "music"
     "music_volume": 100,      # persisted music (ffplay) volume %
 }
 
@@ -284,10 +284,10 @@ def api_config(body):
         cfg["display"] = str(body["display"])
         changed = True
 
-    if "knob_mode" in body:
-        if str(body["knob_mode"]) not in ("both", "piano", "music"):
-            raise ValueError('knob_mode must be "both", "piano" or "music"')
-        cfg["knob_mode"] = str(body["knob_mode"])
+    if "volume_mode" in body:
+        if str(body["volume_mode"]) not in ("both", "piano", "music"):
+            raise ValueError('volume_mode must be "both", "piano" or "music"')
+        cfg["volume_mode"] = str(body["volume_mode"])
         changed = True
 
     if "sink_volume" in body:
@@ -409,17 +409,17 @@ def api_reset_defaults():
             "web_pin_env": bool(os.environ.get(WEB_PIN_ENV, "").strip())}
 
 
-def api_knobs(body):
-    """SWITCH key on the numpad / panel: cycle what the A49 knobs steer."""
+def api_volume_mode(body):
+    """SWITCH key on the numpad / panel: cycle what the pad's volume keys steer."""
     body = body or {}
     if str(body.get("action", "")) != "switch":
         raise ValueError('action must be "switch"')
     cfg = load_config()
     order = ["both", "piano", "music"]
-    current = cfg.get("knob_mode") if cfg.get("knob_mode") in order else "both"
-    cfg["knob_mode"] = order[(order.index(current) + 1) % len(order)]
+    current = cfg.get("volume_mode") if cfg.get("volume_mode") in order else "both"
+    cfg["volume_mode"] = order[(order.index(current) + 1) % len(order)]
     save_config(cfg)
-    return {"ok": True, "knob_mode": cfg["knob_mode"]}
+    return {"ok": True, "volume_mode": cfg["volume_mode"]}
 
 
 def api_music_state():
@@ -752,7 +752,7 @@ def api_health():
         "pad_connected": node is not None,
         "pad_node": node,
         "pad_locked": (load_pad_status() or {}).get("locked"),
-        "knob_mode": cfg.get("knob_mode", "both"),
+        "volume_mode": cfg.get("volume_mode", "both"),
         "pad_code_custom": os.path.exists(PAD_CODE_PATH),
         "web_pin_set": web_pin_set(),
         "lights_saved": bool(sayo_lights.load_saved()),
@@ -914,8 +914,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(api_pad_lights_set(self._body()))
             elif self.path == "/api/web-pin":
                 self._json(api_web_pin(self._body()))
-            elif self.path == "/api/knobs":
-                self._json(api_knobs(self._body()))
+            elif self.path == "/api/volume-mode":
+                self._json(api_volume_mode(self._body()))
             elif self.path == "/api/reset":
                 self._json(api_reset_defaults())
             else:
@@ -1177,11 +1177,11 @@ PAGE = r"""<!doctype html>
       <span class="hint" style="margin:0">Shows the song, progress, and brief volume/lock overlays on the keyboard screen.</span>
     </div>
     <div class="row" style="margin-top:12px">
-      <label class="hint" style="margin:0">A49 knobs 1–2 steer</label>
-      <select id="knob-mode" onchange="saveKnobMode()">
-        <option value="both">Both (1=piano, 2=music)</option>
-        <option value="piano">Piano volume (both knobs)</option>
-        <option value="music">Music volume (both knobs)</option>
+      <label class="hint" style="margin:0">Pad +5%/−5% keys steer</label>
+      <select id="volume-mode" onchange="saveVolumeMode()">
+        <option value="both">Both volumes</option>
+        <option value="piano">Piano volume only</option>
+        <option value="music">Music volume only</option>
       </select>
       <span class="hint" style="margin:0">The numpad SWITCH key (top row, 3rd) cycles this too.</span>
     </div>
@@ -1292,8 +1292,8 @@ async function refreshAll() {
     $('chime').checked = !!s.config.chime;
     const dm = $('display-mode');
     if (dm && document.activeElement !== dm) dm.value = s.config.display || 'song';
-    const km = $('knob-mode');
-    if (km && document.activeElement !== km) km.value = s.config.knob_mode || 'both';
+    const km = $('volume-mode');
+    if (km && document.activeElement !== km) km.value = s.config.volume_mode || 'both';
     $('log').textContent = (s.log || []).join('\n');
     $('log').scrollTop = $('log').scrollHeight;
   } catch (e) { /* keep last state */ }
@@ -1613,10 +1613,10 @@ async function saveDisplay() {
   } catch (e) { toast(e.message, true); refreshAll(); }
 }
 
-async function saveKnobMode() {
+async function saveVolumeMode() {
   try {
-    await api('/api/config', {knob_mode: $('knob-mode').value});
-    toast('Knobs steer: ' + $('knob-mode').value);
+    await api('/api/config', {volume_mode: $('volume-mode').value});
+    toast('Pad volume keys steer: ' + $('volume-mode').value);
   } catch (e) { toast(e.message, true); refreshAll(); }
 }
 

@@ -386,7 +386,7 @@ def main(argv):
                 "music_volume": snap.get("volume"),
                 "soundfont": state.get("soundfont_name") or cfg.get("soundfont"),
                 "locked": read_pad_locked(),
-                "knob_mode": cfg.get("knob_mode"),
+                "volume_mode": cfg.get("volume_mode"),
             }
             if baseline is None:
                 baseline = current
@@ -396,9 +396,9 @@ def main(argv):
                         current["locked"] is not None:
                     new_overlay = ("PAD", "LOCKED" if current["locked"]
                                    else "UNLOCKED")
-                elif current["knob_mode"] != baseline["knob_mode"] and \
-                        current["knob_mode"]:
-                    new_overlay = ("KNOBS", str(current["knob_mode"]).upper())
+                elif current["volume_mode"] != baseline["volume_mode"] and \
+                        current["volume_mode"]:
+                    new_overlay = ("VOLUME", str(current["volume_mode"]).upper())
                 elif current["soundfont"] != baseline["soundfont"] and \
                         current["soundfont"]:
                     sf = os.path.basename(str(current["soundfont"]))

@@ -183,7 +183,7 @@ Default bindings (`keymap.json`):
 | Key | Action | Key | Action |
 | --- | --- | --- | --- |
 | `s` | piano volume +5% | `i` | piano volume −5% |
-| `u` | SWITCH knob mode | `r` | mute |
+| `u` | SWITCH volume mode | `r` | mute |
 | `>` | previous track | `/` | restart track |
 | `b` | music play/pause | `x` | next track |
 | `+` | start/stop piano | `"` | restart piano |
@@ -266,18 +266,18 @@ The digit keys are PIN-only: they feed the PIN buffer and nothing else, so a
 code containing 4, 5 or 6 never disturbs playback. (Earlier versions put
 transport on digits 4/5/6 with hold-4 for previous; that has moved to row 2.)
 
-### Knobs and SWITCH
+### Pad volume keys and SWITCH
 
-The A49's first two knobs (MIDI CC 14/15 on page 1, 22/23 on page 2) steer
-volume, separately: knob 1 = piano volume, knob 2 = music volume. The
-**SWITCH** key (position 3, `u`) cycles what the knobs steer —
-`both → piano → music → both` (startup default `both`); in `piano`/`music`
-mode *both* knobs steer that one volume. The mode is stored in
-`config.json` (`knob_mode`), can be set from the panel's System card, and is
-shown on the A49 display as a transient `KNOBS / PIANO|MUSIC|BOTH` overlay
-when SWITCH is pressed. Knob turns are applied relatively (delta per detent,
-no jump to the knob's resting position) by `piano.py`, which swallows only
-those four CCs — the mod wheel (CC 1) and everything else passes through.
+The pad's `+5%`/`−5%` keys (positions 1–2, `s`/`i`) steer volume according to
+the volume mode: **SWITCH** (position 3, `u`) cycles it —
+`both → piano → music → both` (startup default `both`). In `both` mode one
+press moves *both* volumes together by 5%; in `piano`/`music` mode only that
+volume. The mode is stored in `config.json` (`volume_mode`), can be set from
+the panel's System card, and is shown on the A49 display as a transient
+`VOLUME / PIANO|MUSIC|BOTH` overlay when SWITCH is pressed.
+
+The A49's own knobs are *not* volume controls: every MIDI message from the
+keyboard — knobs included — passes through to FluidSynth unchanged.
 
 ### Reset (position 20)
 

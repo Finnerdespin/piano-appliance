@@ -181,13 +181,30 @@ def write_pad_status(locked):
 
 
 def adjust_volume(delta):
+    """Pad +5%/−5% keys: steer piano and/or music volume per volume_mode.
+
+    Mode "both" (startup default) moves both volumes together; "piano" only
+    the sink volume; "music" only the music volume.  SWITCH cycles it.
+    """
     state = api("/api/state")
-    volume = state.get("volume")
-    if volume is None:
-        volume = state.get("config", {}).get("sink_volume", 80)
-    target = max(0, min(100, int(volume) + delta))
-    api("/api/config", {"sink_volume": target})
-    log(f"volume {volume}% -> {target}%")
+    cfg = state.get("config", {})
+    mode = cfg.get("volume_mode")
+    if mode not in ("both", "piano", "music"):
+        mode = "both"
+    parts = []
+    if mode in ("both", "piano"):
+        volume = cfg.get("sink_volume", state.get("volume", 80))
+        target = max(0, min(100, int(volume) + delta))
+        api("/api/config", {"sink_volume": target})
+        parts.append(f"piano {volume}%->{target}%")
+    if mode in ("both", "music"):
+        snap = api("/api/music")
+        current = int(snap.get("volume", 100))
+        target = max(0, min(100, current + delta))
+        if target != current:
+            api("/api/music", {"action": "volume", "value": target})
+        parts.append(f"music {current}%->{target}%")
+    log(f"volume ({mode}): " + ", ".join(parts))
 
 
 def send_notes(notes, velocity=85, hold=0.9):
@@ -224,7 +241,7 @@ ACTION_HANDLERS = {
         target=send_notes, args=([60, 64, 67, 72],), daemon=True).start(),
         log("test chord")),
     "chime": None,       # filled in below
-    "knob_switch": None,  # filled in below
+    "volume_switch": None,  # filled in below
     "reset_defaults": None,  # filled in below
     "music_play": lambda: (api("/api/music", {"action": "play"}),
                            log("music play/pause")),
@@ -249,12 +266,12 @@ def action_chime():
 ACTION_HANDLERS["chime"] = action_chime
 
 
-def action_knob_switch():
-    result = api("/api/knobs", {"action": "switch"})
-    log(f"knobs now steer: {result.get('knob_mode', '?')}")
+def action_volume_switch():
+    result = api("/api/volume-mode", {"action": "switch"})
+    log(f"pad volume keys now steer: {result.get('volume_mode', '?')}")
 
 
-ACTION_HANDLERS["knob_switch"] = action_knob_switch
+ACTION_HANDLERS["volume_switch"] = action_volume_switch
 
 
 def action_reset_defaults():

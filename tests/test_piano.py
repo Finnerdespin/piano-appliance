@@ -381,7 +381,7 @@ class A49DisplayTests(unittest.TestCase):
         self.assertNotEqual(frame, a49_display.render_overlay("VOLUME", "66%"))
 
 
-class KnobModeTests(unittest.TestCase):
+class VolumeModeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         try:
@@ -392,29 +392,9 @@ class KnobModeTests(unittest.TestCase):
             stub.get_output_names = lambda: []
             stub.Message = lambda *a, **k: types.SimpleNamespace()
             sys.modules["mido"] = stub
-        spec = importlib.util.spec_from_file_location(
-            "piano", os.path.join(REPO, "piano.py"))
-        cls.piano = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cls.piano)
         cls.web = load_web_module()
 
-    def test_knob_target_mapping(self):
-        t = self.piano.knob_target
-        # both (default): knob1 -> piano, knob2 -> music, both pages
-        self.assertEqual(t(14, "both"), "piano")
-        self.assertEqual(t(22, "both"), "piano")
-        self.assertEqual(t(15, "both"), "music")
-        self.assertEqual(t(23, "both"), "music")
-        # piano/music modes: both knobs steer the one volume
-        self.assertEqual(t(15, "piano"), "piano")
-        self.assertEqual(t(22, "piano"), "piano")
-        self.assertEqual(t(14, "music"), "music")
-        self.assertEqual(t(23, "music"), "music")
-        # everything else passes through (mod wheel CC1 included)
-        self.assertIsNone(t(1, "both"))
-        self.assertIsNone(t(7, "music"))
-
-    def test_api_knobs_cycles_and_persists(self):
+    def test_api_volume_mode_cycles_and_persists(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         old_path, old_dir = self.web.CONFIG_PATH, self.web.CONFIG_DIR
@@ -422,17 +402,17 @@ class KnobModeTests(unittest.TestCase):
         self.web.CONFIG_DIR = tmp.name
         self.addCleanup(setattr, self.web, "CONFIG_PATH", old_path)
         self.addCleanup(setattr, self.web, "CONFIG_DIR", old_dir)
-        self.assertEqual(self.web.api_knobs({"action": "switch"})["knob_mode"],
+        self.assertEqual(self.web.api_volume_mode({"action": "switch"})["volume_mode"],
                          "piano")
-        self.assertEqual(self.web.load_config()["knob_mode"], "piano")
-        self.assertEqual(self.web.api_knobs({"action": "switch"})["knob_mode"],
+        self.assertEqual(self.web.load_config()["volume_mode"], "piano")
+        self.assertEqual(self.web.api_volume_mode({"action": "switch"})["volume_mode"],
                          "music")
-        self.assertEqual(self.web.api_knobs({"action": "switch"})["knob_mode"],
+        self.assertEqual(self.web.api_volume_mode({"action": "switch"})["volume_mode"],
                          "both")
         with self.assertRaises(ValueError):
-            self.web.api_knobs({"action": "spin"})
+            self.web.api_volume_mode({"action": "spin"})
         with self.assertRaises(ValueError):
-            self.web.api_config({"knob_mode": "everything"})
+            self.web.api_config({"volume_mode": "everything"})
 
     def test_api_music_volume_persists_to_config(self):
         tmp = tempfile.TemporaryDirectory()
@@ -484,7 +464,7 @@ class KnobModeTests(unittest.TestCase):
         # dirty every setting first
         web.save_config({"soundfont": "/x.sf3", "gain": 1.5, "chime": False,
                          "sink_volume": 12, "display": "off",
-                         "knob_mode": "music"})
+                         "volume_mode": "music"})
         with open(web.PAD_KEYMAP_PATH, "w") as fh:
             fh.write('{"KEY_S": "mute"}')
         with open(web.PAD_CODE_PATH, "w") as fh:
@@ -497,12 +477,12 @@ class KnobModeTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(restarted, [True])
         cfg = web.load_config()
-        self.assertEqual(cfg["knob_mode"], "both")
+        self.assertEqual(cfg["volume_mode"], "both")
         self.assertEqual(cfg["display"], "song")
         self.assertEqual(cfg["sink_volume"], 80)
         self.assertTrue(cfg["chime"])
         self.assertEqual(web.load_pad_keymap().get("KEY_4"), "reset_defaults")
-        self.assertEqual(web.load_pad_keymap().get("KEY_U"), "knob_switch")
+        self.assertEqual(web.load_pad_keymap().get("KEY_U"), "volume_switch")
         self.assertFalse(os.path.exists(web.PAD_CODE_PATH))
         self.assertFalse(os.path.exists(web.WEB_PIN_PATH))
         lights = web.sayo_lights.load_saved()

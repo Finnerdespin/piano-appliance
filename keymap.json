@@ -8,6 +8,6 @@
   "KEY_KPPLUS": "toggle",
   "KEY_R": "mute",
   "KEY_S": "volume_up",
-  "KEY_U": "knob_switch",
+  "KEY_U": "volume_switch",
   "KEY_X": "music_next"
 }
