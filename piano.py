@@ -227,6 +227,10 @@ class KnobVolumes:
                     self._apply(tgt, total)
 
     def _apply(self, target, delta_steps):
+        """Apply a volume delta.  The web API is the primary path (it keeps
+        every layer in sync); if it is unreachable or rejects us, fall back
+        to driving PipeWire directly so the knobs still always work."""
+        new = None
         try:
             if target == "piano":
                 state = _api_json("/api/state")
@@ -240,13 +244,60 @@ class KnobVolumes:
                 new = max(0, min(100, current + delta_steps * PERCENT_PER_STEP))
                 if new != current:
                     _api_json("/api/music", {"action": "volume", "value": new})
-        except Exception as exc:            # noqa: BLE001 - knobs must not kill MIDI
-            log.warning("knob volume failed: %s", exc)
-            return
+        except Exception as exc:            # noqa: BLE001 - knobs must not die
+            log.warning("knob %s volume via API failed (%s); using pactl",
+                        target, exc)
+            new = self._apply_direct(target, delta_steps)
+            if new is None:
+                return
         stamp = time.monotonic()
         if stamp - self._last_log.get(target, 0.0) >= 1.0:
             self._last_log[target] = stamp
             log.info("knob: %s volume -> %d%%", target, new)
+
+    def _apply_direct(self, target, delta_steps):
+        """Fallback: set the volume with pactl, no web service involved."""
+        import re
+        try:
+            if target == "piano":
+                out = subprocess.run(
+                    ["pactl", "get-sink-volume", "@DEFAULT_SINK@"],
+                    capture_output=True, text=True, timeout=3).stdout
+                m = re.search(r"(\d+)%", out or "")
+                current = int(m.group(1)) if m else 80
+                new = max(0, min(100, current + delta_steps * PERCENT_PER_STEP))
+                subprocess.run(
+                    ["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{new}%"],
+                    capture_output=True, timeout=3)
+                cfg = load_config()
+                cfg["sink_volume"] = new
+                with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
+                    json.dump(cfg, fh, indent=2, sort_keys=True)
+                    fh.write("\n")
+                return new
+            out = subprocess.run(
+                ["pactl", "-f", "json", "list", "sink-inputs"],
+                capture_output=True, text=True, timeout=3).stdout
+            for entry in json.loads(out or "[]"):
+                props = entry.get("properties") or {}
+                ident = " ".join(str(props.get(k, "")) for k in
+                                 ("application.name",
+                                  "application.process.binary", "media.name"))
+                if "ffplay" in ident.lower() and entry.get("index") is not None:
+                    # current ffplay stream volume from its volume field
+                    cur = 100
+                    vol = entry.get("volume") or {}
+                    if isinstance(vol, dict) and vol.get("value"):
+                        cur = max(vol["value"].values()) * 100 // 65536
+                    new = max(0, min(100, cur + delta_steps * PERCENT_PER_STEP))
+                    subprocess.run(
+                        ["pactl", "set-sink-input-volume",
+                         str(entry["index"]), f"{new}%"],
+                        capture_output=True, timeout=3)
+                    return new
+        except Exception as exc:            # noqa: BLE001
+            log.warning("knob %s volume direct failed: %s", target, exc)
+        return None
 
 
 def resolve_soundfont(cfg):

@@ -59,6 +59,7 @@ DEFAULTS = {
     "sink_volume": 80,
     "display": "song",        # A49 OLED: "song" (now playing) or "off"
     "knob_mode": "both",      # A49 knobs 1/2 steer: "both" | "piano" | "music"
+    "music_volume": 100,      # persisted music (ffplay) volume %
 }
 
 os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
@@ -105,6 +106,10 @@ def save_config(cfg):
         json.dump(cfg, fh, indent=2, sort_keys=True)
         fh.write("\n")
     os.replace(tmp, CONFIG_PATH)
+
+
+# Restore the persisted music volume into the player (survives web restarts).
+_player.set_volume(load_config().get("music_volume", 100))
 
 
 def soundfonts():
@@ -427,7 +432,12 @@ def api_music(body):
     if action in ("select", "delete"):
         return _player.handle(action, body.get("id"))
     if action in ("shuffle", "repeat", "volume", "playlist"):
-        return _player.handle(action, value=body.get("value"))
+        result = _player.handle(action, value=body.get("value"))
+        if action == "volume":
+            cfg = load_config()
+            cfg["music_volume"] = result.get("volume", cfg.get("music_volume", 100))
+            save_config(cfg)
+        return result
     return _player.handle(action)
 
 

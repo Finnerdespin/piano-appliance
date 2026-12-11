@@ -434,6 +434,26 @@ class KnobModeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.web.api_config({"knob_mode": "everything"})
 
+    def test_api_music_volume_persists_to_config(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        web = self.web
+        old_path, old_dir, old_player = web.CONFIG_PATH, web.CONFIG_DIR, web._player
+        web.CONFIG_PATH = os.path.join(tmp.name, "config.json")
+        web.CONFIG_DIR = tmp.name
+
+        class StubPlayer:
+            def handle(self, action, track_id=None, value=None):
+                return {"volume": int(value)}
+
+        web._player = StubPlayer()
+
+        def restore():
+            web.CONFIG_PATH, web.CONFIG_DIR, web._player = old_path, old_dir, old_player
+        self.addCleanup(restore)
+        web.api_music({"action": "volume", "value": 80})
+        self.assertEqual(web.load_config()["music_volume"], 80)
+
     def test_reset_defaults_restores_everything(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

@@ -72,6 +72,14 @@ class MusicPlayer:
         with self._lock:
             return self._snapshot_locked()
 
+    def set_volume(self, value):
+        """Set the stored music volume (no playback side effects)."""
+        with self._lock:
+            try:
+                self._volume = max(0, min(100, int(float(value))))
+            except (TypeError, ValueError):
+                pass
+
     def handle(self, action, track_id=None, value=None):
         with self._lock:
             if action == "play":
