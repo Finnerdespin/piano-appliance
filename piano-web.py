@@ -27,6 +27,7 @@ import sayo_lights
 from pad_config import (
     ACTIONS as PAD_ACTIONS,
     CODE_PATH as PAD_CODE_PATH,
+    STATUS_PATH as PAD_STATUS_PATH,
     DEFAULT_KEYMAP as PAD_DEFAULT_KEYMAP,
     KEYMAP_PATH as PAD_KEYMAP_PATH,
     MAPPABLE_KEYS,
@@ -56,6 +57,7 @@ DEFAULTS = {
     "gain": 0.7,
     "chime": True,
     "sink_volume": 80,
+    "display": "song",        # A49 OLED: "song" (now playing) or "off"
 }
 
 os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
@@ -270,6 +272,12 @@ def api_config(body):
         cfg["chime"] = bool(body["chime"])
         changed = True
 
+    if "display" in body:
+        if str(body["display"]) not in ("song", "off"):
+            raise ValueError('display must be "song" or "off"')
+        cfg["display"] = str(body["display"])
+        changed = True
+
     if "sink_volume" in body:
         vol = int(body["sink_volume"])
         if not 0 <= vol <= 100:
@@ -366,7 +374,7 @@ def api_music(body):
     action = str(body.get("action", ""))
     if action in ("select", "delete"):
         return _player.handle(action, body.get("id"))
-    if action in ("shuffle", "repeat"):
+    if action in ("shuffle", "repeat", "volume", "playlist"):
         return _player.handle(action, value=body.get("value"))
     return _player.handle(action)
 
@@ -444,6 +452,18 @@ def load_pad_keymap():
     return {k: v for k, v in PAD_DEFAULT_KEYMAP.items()}
 
 
+def load_pad_status():
+    """{'locked': bool} written by piano-pad.py, or None if unavailable."""
+    try:
+        with open(PAD_STATUS_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and "locked" in data:
+            return {"locked": bool(data["locked"])}
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def api_pad():
     return {
         "keymap": load_pad_keymap(),
@@ -451,6 +471,7 @@ def api_pad():
         "actions": [{"id": k, "label": v} for k, v in PAD_ACTIONS.items()],
         "code": {"custom": os.path.exists(PAD_CODE_PATH)},
         "led_count": sayo_lights.LED_COUNT,
+        "locked": (load_pad_status() or {}).get("locked"),
         "web_pin": {"set": web_pin_set(),
                     "env": bool(os.environ.get(WEB_PIN_ENV, "").strip())},
     }
@@ -668,6 +689,7 @@ def api_health():
         "chime": cfg.get("chime"),
         "pad_connected": node is not None,
         "pad_node": node,
+        "pad_locked": (load_pad_status() or {}).get("locked"),
         "pad_code_custom": os.path.exists(PAD_CODE_PATH),
         "web_pin_set": web_pin_set(),
         "lights_saved": bool(sayo_lights.load_saved()),
@@ -1007,6 +1029,15 @@ PAGE = r"""<!doctype html>
       <input type="file" id="music-file" accept=".mp3,.flac,.wav,.ogg,.oga,.opus,.m4a,.aac,.wma,audio/*" multiple onchange="uploadMusic(this)">
       <span class="hint" id="music-up" style="margin:0"></span>
     </div>
+    <div class="row" style="margin-bottom:12px">
+      <label class="hint" style="margin:0">Playlist</label>
+      <select id="music-playlist" onchange="setPlaylist(this.value)"></select>
+      <label class="hint" style="margin:0">Music volume</label>
+      <input type="range" id="music-vol" min="0" max="100" value="100" style="width:130px"
+             oninput="$('music-vol-v').textContent=this.value+'%'"
+             onchange="setMusicVolume(this.value)">
+      <span class="hint" id="music-vol-v" style="margin:0">100%</span>
+    </div>
     <input type="text" id="music-search" placeholder="Search tracks…" style="width:100%; margin-bottom:10px"
            oninput="if (musicState) renderMusic(musicState)">
     <div class="hint" id="music-upnext" style="margin:0 0 8px"></div>
@@ -1070,6 +1101,14 @@ PAGE = r"""<!doctype html>
       </span>
     </div>
     <pre class="log" id="health" style="max-height:none">Loading…</pre>
+    <div class="row" style="margin-top:12px">
+      <label class="hint" style="margin:0">A49 display</label>
+      <select id="display-mode" onchange="saveDisplay()">
+        <option value="song">Now playing</option>
+        <option value="off">Off (blank)</option>
+      </select>
+      <span class="hint" style="margin:0">Shows the song, progress, and brief volume/lock overlays on the keyboard screen.</span>
+    </div>
   </div>
 
   <div class="card" style="margin-top:16px">
@@ -1175,6 +1214,8 @@ async function refreshAll() {
     $('vol').value = s.config.sink_volume;
     $('v-vol').textContent = s.config.sink_volume + '%';
     $('chime').checked = !!s.config.chime;
+    const dm = $('display-mode');
+    if (dm && document.activeElement !== dm) dm.value = s.config.display || 'song';
     $('log').textContent = (s.log || []).join('\n');
     $('log').scrollTop = $('log').scrollHeight;
   } catch (e) { /* keep last state */ }
@@ -1365,6 +1406,25 @@ function renderMusic(s) {
   if (upEl) {
     upEl.textContent = s.up_next_name ? 'Up next: ' + s.up_next_name : '';
   }
+  // music volume slider + playlist select (rebuilt only when options change)
+  const volEl = $('music-vol');
+  if (volEl && document.activeElement !== volEl) {
+    volEl.value = s.volume == null ? 100 : s.volume;
+    $('music-vol-v').textContent = volEl.value + '%';
+  }
+  const plSel = $('music-playlist');
+  if (plSel) {
+    const lists = s.playlists || [];
+    const sig = lists.map(p => p.name + ':' + p.count).join('|');
+    if (plSel.dataset.sig !== sig) {
+      plSel.dataset.sig = sig;
+      plSel.innerHTML = '<option value="__all__">All tracks</option>' + lists.map(p =>
+        `<option value="${p.name === '' ? '__top__' : esc(p.name)}">${esc(p.name || '(top level)')} (${p.count})</option>`
+      ).join('');
+    }
+    const want = s.playlist == null ? '__all__' : (s.playlist === '' ? '__top__' : s.playlist);
+    if (document.activeElement !== plSel) plSel.value = want;
+  }
 
   const tracks = (s && s.tracks) || [];
   if (!tracks.length) {
@@ -1372,10 +1432,14 @@ function renderMusic(s) {
     return;
   }
   const q = (($('music-search') || {}).value || '').trim().toLowerCase();
+  const activePl = s.playlist;   // null = all tracks
   const shown = tracks.map((t, i) => ({t, i})).filter(({t}) =>
-    !q || t.name.toLowerCase().includes(q) || (t.source || '').includes(q));
-  if (q && !shown.length) {
-    $('music-list').innerHTML = '<div class="hint">No tracks match “' + esc(q) + '”.</div>';
+    (activePl == null || (t.folder || '') === activePl) &&
+    (!q || t.name.toLowerCase().includes(q) || (t.source || '').includes(q) ||
+     (t.folder || '').toLowerCase().includes(q)));
+  if (!shown.length) {
+    $('music-list').innerHTML = '<div class="hint">' +
+      (q ? 'No tracks match “' + esc(q) + '”.' : 'No tracks in this playlist.') + '</div>';
     return;
   }
   $('music-list').innerHTML = shown.map(({t, i}) => {
@@ -1454,6 +1518,21 @@ async function cycleRepeat() {
   const cur = (musicState && musicState.repeat) || 'off';
   const next = cur === 'off' ? 'all' : (cur === 'all' ? 'one' : 'off');
   musicAction('repeat', next);
+}
+
+async function setMusicVolume(v) {
+  musicAction('volume', parseInt(v, 10));
+}
+
+async function setPlaylist(v) {
+  musicAction('playlist', v);
+}
+
+async function saveDisplay() {
+  try {
+    await api('/api/config', {display: $('display-mode').value});
+    toast($('display-mode').value === 'off' ? 'A49 display off' : 'A49 display: now playing');
+  } catch (e) { toast(e.message, true); refreshAll(); }
 }
 
 // ---- numpad: key map, PIN and lights ----
@@ -1613,6 +1692,7 @@ async function loadHealth() {
     const lines = [
       'piano service: ' + h.piano_service + '    pad service: ' + h.pad_service + '    web service: ' + h.web_service,
       'numpad: ' + (h.pad_connected ? 'connected (' + h.pad_node + ')' : 'not connected')
+        + '    pad: ' + (h.pad_locked == null ? '?' : (h.pad_locked ? 'locked' : 'unlocked'))
         + '    pad PIN: ' + (h.pad_code_custom ? 'custom' : 'default 2327')
         + '    panel PIN: ' + (h.web_pin_set ? 'set' : 'not set'),
       'lights saved: ' + (h.lights_saved ? 'yes' : 'no')

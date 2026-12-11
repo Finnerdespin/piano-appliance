@@ -2,7 +2,8 @@
 """Headless piano bridge for the Komplete Kontrol A49.
 
 Runs FluidSynth, forwards every MIDI message from the keyboard to it
-unchanged, and plays a short chime once the synth is ready.
+unchanged (except knobs 1 and 2, see below), and plays a short chime once
+the synth is ready.
 
 Runtime settings live in ~/.config/piano/config.json and are edited by the
 web control panel (piano-web.py).
@@ -11,10 +12,12 @@ web control panel (piano-web.py).
 import json
 import logging
 import os
+import queue
 import subprocess
 import sys
 import threading
 import time
+import urllib.request
 
 import mido
 
@@ -42,6 +45,17 @@ FS_LOG = os.path.expanduser("~/.local/state/piano-fluidsynth.log")
 
 CHIME_NOTES = (72, 76, 79, 84)      # C5 E5 G5 C6
 CHIME_VELOCITY = 50
+
+# The A49's first two knobs become volume controls in MIDI mode (page 1:
+# CC 14/15, page 2: CC 22/23 — see kontrol-rs doc/Captured_Codes.md).
+# Knob 1 -> piano (sink) volume, knob 2 -> music volume.  Values are
+# absolute knob positions; we apply them relatively (delta from the previous
+# message for that CC, wrapped at 128) so there is no jump to the knob's
+# resting position, and swallow these CCs instead of forwarding them.
+# Everything else — including CC 1 from the mod wheel — passes through.
+KNOB_CC = {14: "piano", 22: "piano", 15: "music", 23: "music"}
+PERCENT_PER_STEP = 2
+PIANO_URL = os.environ.get("PIANO_URL", "http://127.0.0.1").rstrip("/")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -127,6 +141,83 @@ def play_ready_chime(port):
         log.warning("ready chime failed: %s", exc)
 
 
+def _api_json(path, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    headers = {"Content-Type": "application/json"} if data else {}
+    req = urllib.request.Request(PIANO_URL + path, data=data, headers=headers,
+                                 method="POST" if data else "GET")
+    with urllib.request.urlopen(req, timeout=3) as resp:
+        return json.loads(resp.read() or b"{}")
+
+
+class KnobVolumes:
+    """Turns knob CC deltas into piano/music volume changes (worker thread)."""
+
+    def __init__(self):
+        self._queue = queue.Queue()
+        self._last_raw = {}
+        self._lock = threading.Lock()
+        self._last_log = {}
+        threading.Thread(target=self._worker, daemon=True,
+                         name="knob-volumes").start()
+
+    def feed(self, control, value):
+        """Record one knob CC.  Returns True when the message is swallowed."""
+        target = KNOB_CC.get(control)
+        if target is None:
+            return False
+        with self._lock:
+            prev = self._last_raw.get(control)
+            self._last_raw[control] = value
+        if prev is None:
+            return True                    # baseline only, no jump
+        delta = value - prev
+        if delta > 64:
+            delta -= 128
+        elif delta < -64:
+            delta += 128
+        delta = max(-15, min(15, delta))
+        if delta:
+            self._queue.put((target, delta))
+        return True
+
+    def _worker(self):
+        while True:
+            target, delta = self._queue.get()
+            totals = {target: delta}
+            while True:                    # coalesce a burst of detents
+                try:
+                    t2, d2 = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                totals[t2] = totals.get(t2, 0) + d2
+            for tgt, total in totals.items():
+                if total:
+                    self._apply(tgt, total)
+
+    def _apply(self, target, delta_steps):
+        try:
+            if target == "piano":
+                state = _api_json("/api/state")
+                current = int(state.get("config", {}).get("sink_volume", 80))
+                new = max(0, min(100, current + delta_steps * PERCENT_PER_STEP))
+                if new != current:
+                    _api_json("/api/config", {"sink_volume": new})
+            else:
+                snap = _api_json("/api/music")
+                current = int(snap.get("volume", 100))
+                new = max(0, min(100, current + delta_steps * PERCENT_PER_STEP))
+                if new != current:
+                    _api_json("/api/music", {"action": "volume", "value": new})
+        except Exception as exc:            # noqa: BLE001 - knobs must not kill MIDI
+            log.warning("knob volume failed: %s", exc)
+            return
+        stamp = time.monotonic()
+        if stamp - self._last_log.get(target, 0.0) >= 1.0:
+            self._last_log[target] = stamp
+            log.info("knob: %s volume -> %d%%", target, new)
+
+
 def resolve_soundfont(cfg):
     path = cfg.get("soundfont") or DEFAULT_SOUNDFONT
     if os.path.exists(path):
@@ -176,6 +267,7 @@ def main():
     inp = None
     last_scan = 0.0
     chimed = False
+    knobs = KnobVolumes()
 
     while True:
         if fluidsynth.poll() is not None:
@@ -218,6 +310,9 @@ def main():
                     msg = inp.poll()
                     if msg is None:
                         break
+                    if msg.type == "control_change" and \
+                            knobs.feed(msg.control, msg.value):
+                        continue        # knob 1/2: volume, not synth CC
                     if out is not None:
                         out.send(msg)
             except Exception as exc:            # noqa: BLE001 - keep running

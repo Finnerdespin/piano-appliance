@@ -50,6 +50,11 @@ class MusicPlayer:
         self._shuffle = False
         self._repeat = "off"          # "off" | "all" | "one"
         self._history = []            # previous indices (shuffle "prev")
+        self._volume = 100            # music volume %, independent of piano
+        self._playlist = None         # folder name, or None = all tracks
+        self._started_at = None       # monotonic time the position was 0
+        self._paused_since = None
+        self._duration_cache = {}
         os.makedirs(MUSIC_DIR, exist_ok=True)
         self._scan_locked()
         t = threading.Thread(target=self._watch_loop, daemon=True)
@@ -89,6 +94,10 @@ class MusicPlayer:
                 self._shuffle = bool(value) if value is not None else not self._shuffle
             elif action == "repeat":
                 self._set_repeat_locked(value)
+            elif action == "volume":
+                self._set_volume_locked(value)
+            elif action == "playlist":
+                self._set_playlist_locked(value)
             else:
                 raise ValueError("unsupported action")
             return self._snapshot_locked()
@@ -102,6 +111,115 @@ class MusicPlayer:
             self._repeat = cycle.get(self._repeat, "off")
         else:
             raise ValueError("repeat must be off, all or one")
+
+    # ------------------------------------------------------------------ #
+    # playlists (folders), volume, timing
+    # ------------------------------------------------------------------ #
+    def _folders_locked(self):
+        counts = {}
+        for t in self._tracks:
+            folder = t.get("folder", "")
+            counts[folder] = counts.get(folder, 0) + 1
+        return [{"name": name, "count": counts[name]} for name in sorted(counts)]
+
+    def _play_indices_locked(self):
+        if self._playlist is None:
+            return list(range(len(self._tracks)))
+        return [i for i, t in enumerate(self._tracks)
+                if t.get("folder", "") == self._playlist]
+
+    def _set_playlist_locked(self, value):
+        # "__all__" = every track; "__top__" = the top-level folder (name "");
+        # anything else is a folder name from the snapshot's playlist list.
+        if value is None or str(value) in ("__all__", "all"):
+            self._playlist = None
+            self._history = []
+            return
+        name = "" if str(value) == "__top__" else str(value)
+        if name not in {p["name"] for p in self._folders_locked()}:
+            raise ValueError(f"unknown playlist: {value}")
+        self._playlist = name
+        self._history = []
+
+    def _duration_for(self, path):
+        if path in self._duration_cache:
+            return self._duration_cache[path]
+        value = None
+        rc, out, _ = _run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", path], timeout=5)
+        if rc == 0:
+            try:
+                parsed = float((out or "").strip().splitlines()[0])
+                if parsed > 0:
+                    value = parsed
+            except (ValueError, IndexError):
+                value = None
+        self._duration_cache[path] = value
+        return value
+
+    def _note_duration_locked(self, track):
+        if track is not None:
+            track["duration"] = self._duration_for(track["path"])
+
+    def _elapsed_locked(self):
+        if self._started_at is None:
+            return 0.0
+        end = self._paused_since if (self._paused and self._paused_since
+                                     is not None) else time.monotonic()
+        return max(0.0, end - self._started_at)
+
+    def _set_volume_locked(self, value):
+        try:
+            vol = int(float(value))
+        except (TypeError, ValueError):
+            raise ValueError("volume must be a number") from None
+        self._volume = max(0, min(100, vol))
+        proc = self._proc
+        if proc is None or proc.poll() is not None:
+            return
+        if self._apply_sink_volume_locked():
+            return
+        # Fallback: restart the track at the current position with -volume.
+        cur = self._current_locked()
+        if cur is None:
+            return
+        elapsed = self._elapsed_locked()
+        was_paused = self._paused
+        self._stop_locked()
+        self._spawn_locked(cur["path"], start_sec=elapsed)
+        if was_paused:
+            try:
+                os.kill(self._proc.pid, signal.SIGSTOP)
+                self._paused = True
+                self._paused_since = time.monotonic()
+            except (OSError, AttributeError):
+                pass
+
+    def _apply_sink_volume_locked(self):
+        """Set the ffplay stream volume live via pactl; True on success."""
+        import json as _json
+        rc, out, _ = _run(["pactl", "-f", "json", "list", "sink-inputs"], timeout=3)
+        if rc != 0 or not out.strip():
+            return False
+        try:
+            entries = _json.loads(out)
+        except ValueError:
+            return False
+        for entry in entries or []:
+            props = entry.get("properties") or {}
+            ident = " ".join(str(props.get(k, "")) for k in
+                             ("application.name", "application.process.binary",
+                              "media.name", "application.icon_name"))
+            if "ffplay" in ident.lower():
+                idx = entry.get("index")
+                if idx is None:
+                    return False
+                rc2, _, _ = _run(
+                    ["pactl", "set-sink-input-volume", str(idx),
+                     f"{self._volume}%"], timeout=3)
+                return rc2 == 0
+        return False
 
     def track(self, track_id):
         """Return a copy of one track (for downloads), or None."""
@@ -192,41 +310,57 @@ class MusicPlayer:
             "repeat": self._repeat,
             "up_next_index": up_index,
             "up_next_name": up_name,
+            "volume": self._volume,
+            "elapsed_s": round(self._elapsed_locked(), 1) if proc_alive else 0.0,
+            "duration_s": (round(cur["duration"], 1)
+                           if cur and cur.get("duration") else None),
+            "playlist": self._playlist,
+            "playlists": self._folders_locked(),
         }
 
     def _peek_next_locked(self):
         """(index, name) the auto-advance would play next, or (None, label)."""
-        if not self._tracks:
+        indices = self._play_indices_locked()
+        if not indices:
             return None, None
         if self._repeat == "one" and self._current_locked() is not None:
             cur = self._current_locked()
             return self._index, cur["name"]
         if self._shuffle:
             return None, "a random track"
-        nxt = self._index + 1
-        if 0 <= nxt < len(self._tracks):
-            return nxt, self._tracks[nxt]["name"]
+        if self._index in indices:
+            pos = indices.index(self._index)
+            if pos + 1 < len(indices):
+                nxt = indices[pos + 1]
+                return nxt, self._tracks[nxt]["name"]
+        elif self._index < 0:
+            return indices[0], self._tracks[indices[0]]["name"]
         if self._repeat == "all":
-            return 0, self._tracks[0]["name"]
+            return indices[0], self._tracks[indices[0]]["name"]
         return None, None
 
     def _advance_index_locked(self):
         """Index for auto-advance on natural track end, or None to stop."""
-        if not self._tracks:
+        indices = self._play_indices_locked()
+        if not indices:
             return None
         if self._repeat == "one" and self._current_locked() is not None:
             return self._index
         if self._shuffle:
-            return self._random_next_locked()
-        nxt = self._index + 1
-        if nxt >= len(self._tracks):
-            return 0 if self._repeat == "all" else None
-        return nxt
+            return self._random_next_locked(indices)
+        if self._index in indices:
+            pos = indices.index(self._index)
+            if pos + 1 < len(indices):
+                return indices[pos + 1]
+        return indices[0] if self._repeat == "all" else None
 
-    def _random_next_locked(self):
-        if len(self._tracks) <= 1:
-            return 0 if self._tracks else None
-        choices = [i for i in range(len(self._tracks)) if i != self._index]
+    def _random_next_locked(self, indices=None):
+        indices = indices if indices is not None else self._play_indices_locked()
+        if not indices:
+            return None
+        if len(indices) <= 1:
+            return indices[0]
+        choices = [i for i in indices if i != self._index]
         return random.choice(choices)
 
     def _current_locked(self):
@@ -238,6 +372,8 @@ class MusicPlayer:
         proc = self._proc
         self._proc = None
         self._paused = False
+        self._started_at = None
+        self._paused_since = None
         if proc is None:
             return
         try:
@@ -257,7 +393,12 @@ class MusicPlayer:
                 pass
 
     def _spawn_locked(self, path, start_sec=0):
-        cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error"]
+        for t in self._tracks:
+            if t["path"] == path:
+                self._note_duration_locked(t)
+                break
+        cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error",
+               "-volume", str(self._volume)]
         if start_sec > 0:
             cmd += ["-ss", str(float(start_sec))]
         cmd.append(path)
@@ -268,17 +409,22 @@ class MusicPlayer:
                 stderr=subprocess.DEVNULL,
             )
             self._paused = False
+            self._paused_since = None
+            self._started_at = time.monotonic() - float(start_sec or 0)
         except OSError as exc:
             self._proc = None
             self._paused = False
+            self._started_at = None
+            self._paused_since = None
             raise RuntimeError(f"could not start player: {exc}") from exc
 
     def _start_current_locked(self, restart=False):
         cur = self._current_locked()
         if cur is None:
-            if self._tracks:
-                self._index = 0
-                cur = self._tracks[0]
+            indices = self._play_indices_locked()
+            if indices:
+                self._index = indices[0]
+                cur = self._tracks[self._index]
             else:
                 raise RuntimeError("no tracks available")
         # restart from 0 always for explicit start; also used internally
@@ -295,9 +441,11 @@ class MusicPlayer:
         proc = self._proc
         alive = proc is not None and proc.poll() is None
         if not alive:
-            # start current (or first)
-            if self._current_locked() is None and self._tracks:
-                self._index = 0
+            # start current (or first in the active playlist)
+            if self._current_locked() is None:
+                indices = self._play_indices_locked()
+                if indices:
+                    self._index = indices[0]
             self._start_current_locked(restart=True)
             return
         if self._paused:
@@ -309,6 +457,9 @@ class MusicPlayer:
                 self._paused = False
                 self._start_current_locked(restart=True)
                 return
+            if self._paused_since is not None and self._started_at is not None:
+                self._started_at += time.monotonic() - self._paused_since
+            self._paused_since = None
             self._paused = False
         else:
             try:
@@ -317,6 +468,7 @@ class MusicPlayer:
                 self._proc = None
                 self._paused = False
                 return
+            self._paused_since = time.monotonic()
             self._paused = True
 
     def _find_locked(self, track_id):
@@ -330,7 +482,11 @@ class MusicPlayer:
         raise ValueError("unknown track")
 
     def _select_locked(self, track_id):
-        i, _ = self._find_locked(track_id)
+        i, track = self._find_locked(track_id)
+        if self._playlist is not None and \
+                track.get("folder", "") != self._playlist:
+            self._playlist = track.get("folder", "")
+            self._history = []
         self._index = i
         self._start_current_locked(restart=True)
 
@@ -349,28 +505,30 @@ class MusicPlayer:
         self._scan_locked()
 
     def _step_locked(self, delta):
-        if not self._tracks:
+        indices = self._play_indices_locked()
+        if not indices:
             raise RuntimeError("no tracks available")
-        if self._index < 0:
-            self._index = 0 if delta >= 0 else len(self._tracks) - 1
+        if self._index not in indices:
+            self._index = indices[0] if delta >= 0 else indices[-1]
         elif delta > 0 and self._shuffle:
             self._history.append(self._index)
-            self._index = self._random_next_locked()
-        elif delta < 0 and self._shuffle and self._history:
+            self._index = self._random_next_locked(indices)
+        elif delta < 0 and self._shuffle and self._history and \
+                self._history[-1] in indices:
             self._index = self._history.pop()
         else:
-            new = self._index + delta
-            if new < 0 or new >= len(self._tracks):
-                # clamp at ends; stop at end as per spec (repeat-all wraps on
-                # manual next too, unless the user picked a sequential stop)
+            pos = indices.index(self._index)
+            newpos = pos + delta
+            if newpos < 0 or newpos >= len(indices):
+                # clamp at the ends of the active playlist; repeat-all wraps
                 if delta > 0 and self._repeat == "all":
-                    self._index = 0
+                    self._index = indices[0]
                 else:
                     self._stop_locked()
-                    self._index = 0 if new < 0 else len(self._tracks) - 1
+                    self._index = indices[0] if newpos < 0 else indices[-1]
                     return
             else:
-                self._index = new
+                self._index = indices[newpos]
         self._start_current_locked(restart=True)
 
     # ------------------------------------------------------------------ #
@@ -427,6 +585,12 @@ class MusicPlayer:
             elif self._index >= len(self._tracks):
                 self._index = len(self._tracks) - 1
 
+        # a playlist whose folder vanished falls back to everything
+        if self._playlist is not None and \
+                self._playlist not in {t.get("folder", "") for t in tracks}:
+            self._playlist = None
+            self._history = []
+
     def _collect_dir(self, root, source, tracks, seen, depth):
         # walk up to depth levels below root (root itself counts as level 0)
         root = os.path.realpath(root)
@@ -452,11 +616,16 @@ class MusicPlayer:
                 if real in seen:
                     continue
                 seen.add(real)
+                rel = os.path.relpath(dirpath, root)
+                folder = "" if rel == "." else rel
+                if source != "local":
+                    folder = os.path.join(root, folder) if folder else root
                 tracks.append({
                     "id": 0,
                     "name": name,
                     "source": source,
                     "path": real,
+                    "folder": folder,
                 })
 
     def _mount_removable_best_effort(self):

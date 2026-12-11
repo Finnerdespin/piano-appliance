@@ -28,6 +28,7 @@ from pad_config import (
     DEFAULT_KEYMAP,
     KEYMAP_PATH,
     POSITIONS,
+    STATUS_PATH,
 )
 import sayo_lights
 
@@ -164,6 +165,18 @@ def api(path, payload=None, method=None):
 
 def log(msg):
     print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+def write_pad_status(locked):
+    """Publish lock state for the panel/A49 display (best effort)."""
+    try:
+        os.makedirs(os.path.dirname(STATUS_PATH), exist_ok=True)
+        tmp = STATUS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"locked": bool(locked), "ts": int(time.time())}, fh)
+        os.replace(tmp, STATUS_PATH)
+    except OSError:
+        pass
 
 
 def adjust_volume(delta):
@@ -410,6 +423,7 @@ def daemon():
         threading.Thread(target=work, daemon=True).start()
 
     schedule_lights(True, "locked at startup")
+    write_pad_status(True)
 
     # Safety net: if a press ever clears a key's lamp at the firmware level,
     # put its colour back when the key is released.  (Records are normally
@@ -554,6 +568,7 @@ def daemon():
                     entered = ""
                     toggled = True
                     log("UNLOCKED" if not locked else "LOCKED")
+                    write_pad_status(locked)
                     schedule_lights(locked,
                                     "unlocked" if not locked else "locked")
                 if (not toggled) and (not locked) and key in MUSIC_KEYS:

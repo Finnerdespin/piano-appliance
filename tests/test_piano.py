@@ -47,14 +47,16 @@ class FakeProc:
         return 0
 
 
-def make_player(testcase):
-    """A MusicPlayer over a temp dir with 3 dummy tracks and a fake spawn."""
+def make_player(testcase, files=("alpha.mp3", "bravo.mp3", "charlie.mp3")):
+    """A MusicPlayer over a temp dir with dummy tracks and a fake spawn."""
     tmp = tempfile.TemporaryDirectory()
     testcase.addCleanup(tmp.cleanup)
     music_dir = os.path.join(tmp.name, "music")
     os.makedirs(music_dir)
-    for name in ("alpha.mp3", "bravo.mp3", "charlie.mp3"):
-        with open(os.path.join(music_dir, name), "wb") as fh:
+    for name in files:
+        path = os.path.join(music_dir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
             fh.write(b"not real audio")
     old_dir, old_roots = music_player.MUSIC_DIR, music_player.SCAN_ROOTS
     music_player.MUSIC_DIR = music_dir
@@ -135,6 +137,51 @@ class MusicPlayerTests(unittest.TestCase):
         snap = player.handle("delete", track["id"])
         self.assertEqual(len(snap["tracks"]), 2)
         self.assertFalse(os.path.exists(os.path.join(music_dir, track["name"])))
+
+    def test_snapshot_volume_playlist_and_timing_defaults(self):
+        player, _ = make_player(self)
+        snap = player.snapshot()
+        self.assertEqual(snap["volume"], 100)
+        self.assertIsNone(snap["playlist"])
+        self.assertEqual(snap["playlists"], [{"name": "", "count": 3}])
+        self.assertEqual(snap["elapsed_s"], 0.0)
+        self.assertIsNone(snap["duration_s"])   # dummy files do not probe
+        self.assertTrue(all(t["folder"] == "" for t in snap["tracks"]))
+
+    def test_volume_clamps_and_validates(self):
+        player, _ = make_player(self)
+        first = player.snapshot()["tracks"][0]
+        player.handle("select", first["id"])
+        self.assertEqual(player.handle("volume", value=55)["volume"], 55)
+        self.assertEqual(player.handle("volume", value=999)["volume"], 100)
+        self.assertEqual(player.handle("volume", value=-5)["volume"], 0)
+        with self.assertRaises(ValueError):
+            player.handle("volume", value="loud")
+
+    def test_playlist_scopes_transport_to_folder(self):
+        player, _ = make_player(
+            self, files=("rock/one.mp3", "rock/two.mp3", "jazz/three.mp3"))
+        snap = player.snapshot()
+        self.assertEqual(snap["playlists"],
+                         [{"name": "jazz", "count": 1},
+                          {"name": "rock", "count": 2}])
+        snap = player.handle("playlist", value="rock")
+        self.assertEqual(snap["playlist"], "rock")
+        one = [t for t in snap["tracks"] if t["name"] == "one.mp3"][0]
+        snap = player.handle("select", one["id"])
+        self.assertEqual(snap["name"], "one.mp3")
+        snap = player.handle("next")
+        self.assertEqual(snap["name"], "two.mp3")
+        # repeat off: next at the playlist end stops instead of leaving it
+        snap = player.handle("next")
+        self.assertEqual(snap["name"], "two.mp3")
+        self.assertFalse(snap["playing"])
+        snap = player.handle("prev")
+        self.assertEqual(snap["name"], "one.mp3")
+        snap = player.handle("playlist", value="__all__")
+        self.assertIsNone(snap["playlist"])
+        with self.assertRaises(ValueError):
+            player.handle("playlist", value="nope")
 
 
 class SayoLightsTests(unittest.TestCase):
@@ -306,6 +353,32 @@ class A49DisplayTests(unittest.TestCase):
             self.assertEqual(set(report[9:]), {0x00})
         dark = a49_display.frame_reports(bytes(512))
         self.assertEqual(set(dark[0][9:]), {0xFF})
+
+    def test_fmt_time(self):
+        self.assertEqual(a49_display.fmt_time(None), "--:--")
+        self.assertEqual(a49_display.fmt_time(0), "0:00")
+        self.assertEqual(a49_display.fmt_time(65), "1:05")
+        self.assertEqual(a49_display.fmt_time(3661), "1:01:01")
+
+    def test_render_with_progress_and_marquee(self):
+        snap = {"name": "Short.mp3", "current": 0, "playing": True,
+                "tracks": [{}], "elapsed_s": 30.0, "duration_s": 120.0}
+        early = a49_display.render_snapshot(snap, now=100.0)
+        later = dict(snap, elapsed_s=90.0)
+        self.assertNotEqual(early, a49_display.render_snapshot(later, now=100.0))
+        long_snap = {"name": ("A Very Long Song Title That Keeps Going "
+                              "And Going And Going.mp3"),
+                     "current": 0, "playing": True, "tracks": [{}],
+                     "elapsed_s": 0.0, "duration_s": 60.0}
+        f1 = a49_display.render_snapshot(long_snap, now=100.0)
+        f2 = a49_display.render_snapshot(long_snap, now=103.0)
+        self.assertNotEqual(f1, f2)          # marquee scrolled
+
+    def test_render_overlay(self):
+        frame = a49_display.render_overlay("VOLUME", "65%")
+        self.assertEqual(len(frame), 512)
+        self.assertTrue(any(frame))
+        self.assertNotEqual(frame, a49_display.render_overlay("VOLUME", "66%"))
 
 
 class BackupTests(unittest.TestCase):

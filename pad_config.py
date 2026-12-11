@@ -11,6 +11,7 @@ CONFIG_DIR = os.path.expanduser("~/.config/piano-pad")
 KEYMAP_PATH = os.path.join(CONFIG_DIR, "keymap.json")
 CODE_PATH = os.path.join(CONFIG_DIR, "code")
 LIGHTS_PATH = os.path.join(CONFIG_DIR, "lights.json")
+STATUS_PATH = os.path.join(CONFIG_DIR, "status.json")
 
 DEFAULT_CODE = "2327"
 MIN_CODE_LEN = 4

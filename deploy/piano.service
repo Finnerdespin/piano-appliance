@@ -4,6 +4,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+Environment=PIANO_URL=http://127.0.0.1
 ExecStart=/home/finn/.local/bin/piano.py
 Restart=always
 RestartSec=3

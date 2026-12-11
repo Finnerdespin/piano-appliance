@@ -131,30 +131,129 @@ def frame_reports(frame):
     return reports
 
 
+def draw_text_scaled(frame, x, row, text, scale=2):
+    """Draw text with each glyph pixel scaled ×scale (for overlay values)."""
+    column = x
+    for ch in text:
+        glyph = FONT.get(ch, FONT["?"])
+        for glyph_col in glyph:
+            for sx in range(scale):
+                target = column + sx
+                if target >= WIDTH:
+                    continue
+                for r in range(7):
+                    if glyph_col & (1 << r):
+                        for sy in range(scale):
+                            y = row + r * scale + sy
+                            if y < PAGES * 8:
+                                frame[(y // 8) * PAGE_BYTES + target] |= 1 << (y % 8)
+            column += scale
+        column += scale
+
+
+def text_width(text, scale=1):
+    if not text:
+        return 0
+    return (len(text) * 6 - 1) * scale
+
+
+def draw_centered(frame, row, text, scale=1):
+    x = max(0, (WIDTH - text_width(text, scale)) // 2)
+    if scale == 1:
+        draw_text(frame, x, row, text)
+    else:
+        draw_text_scaled(frame, x, row, text, scale)
+
+
+def draw_bar(frame, x, row, width, height, fraction):
+    filled = int(round(width * max(0.0, min(1.0, fraction or 0.0))))
+    for dx in range(width):
+        target = x + dx
+        if target >= WIDTH:
+            break
+        for dy in range(height):
+            y = row + dy
+            if y >= PAGES * 8:
+                continue
+            edge = dy == 0 or dy == height - 1 or dx == 0 or dx == width - 1
+            if edge or dx <= filled:
+                frame[(y // 8) * PAGE_BYTES + target] |= 1 << (y % 8)
+
+
+def fmt_time(seconds):
+    if seconds is None:
+        return "--:--"
+    total = int(round(seconds))
+    if total < 0:
+        total = 0
+    hours, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{mins:02d}:{secs:02d}"
+    return f"{mins}:{secs:02d}"
+
+
+def render_overlay(label, value):
+    """Big transient message: small label on row 0, value scaled below it."""
+    frame = bytearray(FRAME_BYTES)
+    draw_centered(frame, 0, fix_text(label))
+    value = fix_text(value)
+    if text_width(value, scale=2) <= WIDTH:
+        draw_centered(frame, 9, value, scale=2)
+    else:
+        for i, line in enumerate(wrap(value)[:2]):
+            draw_centered(frame, 9 + i * 8, line)
+    return bytes(frame)
+
+
 def song_title(name):
     base = os.path.basename(name or "")
     root, _ext = os.path.splitext(base)
     return fix_text(root).strip() or fix_text(base).strip()
 
 
-def render_snapshot(snap):
-    """Build the 512-byte frame for a music snapshot dict."""
+def render_snapshot(snap, now=None):
+    """Build the 512-byte frame for a music snapshot dict.
+
+    Layout: title on rows 0/8 (marquee-scrolled on row 0 when it does not
+    fit two lines), progress bar at row 17, status/time on row 24.
+    """
+    if now is None:
+        now = time.monotonic()
     frame = bytearray(FRAME_BYTES)
-    name = (snap or {}).get("name")
-    tracks = (snap or {}).get("tracks") or []
-    current = (snap or {}).get("current", -1)
-    if name:
-        lines = wrap(song_title(name))[:3]
-        if len(lines) == 3 and len(wrap(song_title(name))) > 3:
-            lines[2] = lines[2][:CHARS_PER_LINE - 1] + "+"
-        status = "PLAYING" if snap.get("playing") else \
-            ("PAUSED" if snap.get("paused") else "STOPPED")
-        pos = f"{current + 1}/{len(tracks)}" if 0 <= current < len(tracks) else ""
-        lines.append(f"{pos} {status}".strip())
+    snap = snap or {}
+    name = snap.get("name")
+    tracks = snap.get("tracks") or []
+    current = snap.get("current", -1)
+    if not name:
+        for i, line in enumerate(["NO SONG", "", "PIANO READY"]):
+            draw_text(frame, 0, i * 8, line)
+        return bytes(frame)
+
+    title = song_title(name)
+    if len(title) > 2 * CHARS_PER_LINE:
+        text = title + "   "
+        offset = int(now * 2) % len(text)
+        window = (text * 2)[offset:offset + CHARS_PER_LINE]
+        draw_text(frame, 0, 0, window)
     else:
-        lines = ["NO SONG", "", "PIANO READY"]
-    for i, line in enumerate(lines[:4]):
-        draw_text(frame, 0, i * 8, line)
+        for i, line in enumerate(wrap(title)[:2]):
+            draw_text(frame, 0, i * 8, line)
+
+    elapsed = float(snap.get("elapsed_s") or 0.0)
+    duration = snap.get("duration_s")
+    fraction = (elapsed / duration) if duration else 0.0
+    draw_bar(frame, 0, 17, WIDTH, 5, fraction)
+
+    status = "PLAYING" if snap.get("playing") else \
+        ("PAUSED" if snap.get("paused") else "STOPPED")
+    pos = f"{current + 1}/{len(tracks)}" if 0 <= current < len(tracks) else ""
+    left = f"{pos} {status}".strip()
+    times = f"{fmt_time(elapsed)} / {fmt_time(duration)}"
+    combined = f"{left} {times}" if left else times
+    if len(combined) > CHARS_PER_LINE:
+        combined = f"{status} {times}"
+    draw_text(frame, 0, 24, combined[:CHARS_PER_LINE])
     return bytes(frame)
 
 
@@ -216,10 +315,27 @@ class Display:
         self._node = None
 
 
-def fetch_snapshot():
-    url = PIANO_URL.rstrip("/") + "/api/music"
+def fetch_json(path):
+    url = PIANO_URL.rstrip("/") + path
     with urllib.request.urlopen(url, timeout=3) as resp:
         return json.loads(resp.read() or b"{}")
+
+
+def fetch_snapshot():
+    return fetch_json("/api/music")
+
+
+PAD_STATUS_PATH = os.path.expanduser("~/.config/piano-pad/status.json")
+OVERLAY_SECONDS = 2.5
+
+
+def read_pad_locked():
+    try:
+        with open(PAD_STATUS_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return bool(data["locked"]) if isinstance(data, dict) else None
+    except (OSError, ValueError, KeyError):
+        return None
 
 
 def main(argv):
@@ -248,13 +364,65 @@ def main(argv):
     disp = Display()
     last_frame = None
     last_label = None
+    baseline = None            # last seen values for overlay change detection
+    overlay = None             # (frame_bytes, expiry_monotonic)
     while not stop["flag"]:
         try:
             if disp._fd is None and not disp.open():
                 time.sleep(3)
                 continue
             snap = fetch_snapshot()
-            frame = render_snapshot(snap)
+            try:
+                state = fetch_json("/api/state")
+            except Exception:                    # noqa: BLE001 - overlays only
+                state = {}
+            cfg = state.get("config", {}) if isinstance(state, dict) else {}
+            now = time.monotonic()
+
+            # ---- change detection for transient overlays ----
+            current = {
+                "volume": cfg.get("sink_volume"),
+                "mute": bool(state.get("mute")) if state else None,
+                "music_volume": snap.get("volume"),
+                "soundfont": state.get("soundfont_name") or cfg.get("soundfont"),
+                "locked": read_pad_locked(),
+            }
+            if baseline is None:
+                baseline = current
+            else:
+                new_overlay = None
+                if current["locked"] != baseline["locked"] and \
+                        current["locked"] is not None:
+                    new_overlay = ("PAD", "LOCKED" if current["locked"]
+                                   else "UNLOCKED")
+                elif current["soundfont"] != baseline["soundfont"] and \
+                        current["soundfont"]:
+                    sf = os.path.basename(str(current["soundfont"]))
+                    new_overlay = ("SOUNDFONT", os.path.splitext(sf)[0])
+                elif current["volume"] != baseline["volume"] and \
+                        current["volume"] is not None:
+                    new_overlay = ("VOLUME", "MUTED" if current["mute"]
+                                   else f'{current["volume"]}%')
+                elif current["mute"] != baseline["mute"]:
+                    new_overlay = ("VOLUME", "MUTED" if current["mute"]
+                                   else f'{current["volume"]}%')
+                if new_overlay is None and \
+                        current["music_volume"] != baseline["music_volume"] and \
+                        current["music_volume"] is not None:
+                    new_overlay = ("MUSIC VOL", f'{current["music_volume"]}%')
+                if new_overlay:
+                    overlay = (render_overlay(*new_overlay),
+                               now + OVERLAY_SECONDS)
+                    log(f"overlay: {new_overlay[0]} {new_overlay[1]}")
+                baseline = current
+
+            # ---- choose the frame ----
+            if cfg.get("display") == "off":
+                frame = bytes(FRAME_BYTES)
+            elif overlay is not None and now < overlay[1]:
+                frame = overlay[0]
+            else:
+                frame = render_snapshot(snap, now=now)
             if frame != last_frame:
                 disp.show(frame)
                 last_frame = frame
