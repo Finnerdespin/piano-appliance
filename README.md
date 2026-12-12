@@ -263,8 +263,10 @@ deliberately excluded, so keep the file somewhere safe anyway.
 
 ### Power (position 24) and self-update
 
-Position 24 (`Enter`) toggles the appliance power (it works even while
-locked). Turning **off** stops the piano service, pauses the music (it
+Position 24 (`Enter`) toggles the appliance power. Turning **off** requires
+an unlocked pad (pressing Enter while locked is ignored, apart from the
+WiFi join attempt); waking back **on** works while locked. Turning off
+stops the piano service, pauses the music (it
 remembers whether it was playing), blanks the A49 display and turns every
 pad light off. The Pi and the pad daemon stay alive — pressing Enter
 again turns everything back on, resumes the music if it was playing, and

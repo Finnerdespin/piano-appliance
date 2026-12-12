@@ -426,6 +426,22 @@ def try_wifi_connect(ssid=WIFI_SSID):
             + (f" ({detail[-1]})" if detail else ""))
 
 
+def power_toggle_allowed(locked, power_off):
+    """Enter/powerkey asymmetry: turning OFF needs an unlocked pad;
+    turning back ON (waking) works while locked."""
+    return power_off or not locked
+
+
+def initial_power_off():
+    """Best-effort sync with the web config at daemon startup."""
+    try:
+        state = api("/api/state")
+        cfg = state.get("config", {}) if isinstance(state, dict) else {}
+        return cfg.get("power") == "off"
+    except Exception:                    # noqa: BLE001 - panel may not be up yet
+        return False
+
+
 def spawn_selfupdate():
     """Kick the Pi's git self-update (detached; helper re-launches itself
     as a transient service and restarts everything when done)."""
@@ -626,13 +642,15 @@ def daemon():
     code = load_code()
     locked = True
     entered = ""
-    log(f"startup: {len(keymap)} keys mapped, target {PIANO_URL}, LOCKED")
 
     # Appliance power (position 24 / Enter): while off, lights stay black
     # and every other keymap action is ignored.  Tracked locally from the
-    # /api/power response; the pad daemon itself keeps running.
-    power_off = False
+    # /api/power response; the pad daemon itself keeps running.  Turning
+    # off requires an unlocked pad; waking works while locked.
+    power_off = initial_power_off()
     power_off_ignore_logged = False
+    log(f"startup: {len(keymap)} keys mapped, target {PIANO_URL}, LOCKED, "
+        f"power {'off' if power_off else 'on'}")
 
     # Lighting follows the lock state and is re-applied whenever the pad
     # (re)attaches: locked = dim red on all keys, unlocked = saved colours.
@@ -880,6 +898,9 @@ def daemon():
                 was_off = power_off
                 # Every Enter press also tries to (re)join the WiFi network.
                 threading.Thread(target=try_wifi_connect, daemon=True).start()
+                if not power_toggle_allowed(locked, power_off):
+                    log("power off ignored while locked (unlock with PIN first)")
+                    continue
                 try:
                     result = api("/api/power", {"action": "toggle"})
                 except (urllib.error.URLError, OSError, ValueError) as exc:

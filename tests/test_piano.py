@@ -635,6 +635,30 @@ class ResetGateTests(unittest.TestCase):
         self.assertEqual(choose("Hackernet", ["Home"], "Home"),
                          ["device", "wifi", "connect", "Hackernet"])
 
+    def test_power_toggle_allowed_asymmetric(self):
+        allowed = self.pad.power_toggle_allowed
+        self.assertFalse(allowed(locked=True, power_off=False))   # off needs unlock
+        self.assertTrue(allowed(locked=True, power_off=True))    # wake while locked
+        self.assertTrue(allowed(locked=False, power_off=False))  # off while unlocked
+        self.assertTrue(allowed(locked=False, power_off=True))   # on while unlocked
+
+    def test_initial_power_off_from_api(self):
+        old_api = self.pad.api
+        try:
+            self.pad.api = lambda path, payload=None, method=None: \
+                {"config": {"power": "off"}}
+            self.assertTrue(self.pad.initial_power_off())
+            self.pad.api = lambda path, payload=None, method=None: \
+                {"config": {"power": "on"}}
+            self.assertFalse(self.pad.initial_power_off())
+
+            def boom(path, payload=None, method=None):
+                raise OSError("panel down")
+            self.pad.api = boom
+            self.assertFalse(self.pad.initial_power_off())
+        finally:
+            self.pad.api = old_api
+
 
 class BackupTests(unittest.TestCase):
     @classmethod
