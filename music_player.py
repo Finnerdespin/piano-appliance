@@ -54,6 +54,7 @@ class MusicPlayer:
         self._playlist = None         # folder name, or None = all tracks
         self._started_at = None       # monotonic time the position was 0
         self._paused_since = None
+        self._ducked = False          # paused by an SFX duck (auto-resume)
         self._duration_cache = {}
         os.makedirs(MUSIC_DIR, exist_ok=True)
         self._scan_locked()
@@ -106,6 +107,10 @@ class MusicPlayer:
                 self._set_volume_locked(value)
             elif action == "playlist":
                 self._set_playlist_locked(value)
+            elif action == "duck":
+                self._duck_locked()
+            elif action == "unduck":
+                self._unduck_locked()
             elif action == "playlist_digit":
                 self._set_playlist_digit_locked(value)
             else:
@@ -445,6 +450,7 @@ class MusicPlayer:
         proc = self._proc
         self._proc = None
         self._paused = False
+        self._ducked = False
         self._started_at = None
         self._paused_since = None
         if proc is None:
@@ -482,11 +488,13 @@ class MusicPlayer:
                 stderr=subprocess.DEVNULL,
             )
             self._paused = False
+            self._ducked = False
             self._paused_since = None
             self._started_at = time.monotonic() - float(start_sec or 0)
         except OSError as exc:
             self._proc = None
             self._paused = False
+            self._ducked = False
             self._started_at = None
             self._paused_since = None
             raise RuntimeError(f"could not start player: {exc}") from exc
@@ -543,6 +551,44 @@ class MusicPlayer:
                 return
             self._paused_since = time.monotonic()
             self._paused = True
+
+    def _duck_locked(self):
+        """Pause playback for an SFX (auto-resumed by _unduck_locked).
+
+        Only pauses when actually playing; a user-paused player is left
+        alone and _unduck_locked will not resume it.
+        """
+        self._ducked = False
+        proc = self._proc
+        if proc is None or self._paused or proc.poll() is not None:
+            return
+        try:
+            os.kill(proc.pid, signal.SIGSTOP)
+        except OSError:
+            return
+        self._paused_since = time.monotonic()
+        self._paused = True
+        self._ducked = True
+
+    def _unduck_locked(self):
+        """Resume after an SFX, but only if _duck_locked paused us."""
+        if not self._ducked:
+            return
+        self._ducked = False
+        proc = self._proc
+        if proc is None or not self._paused:
+            return
+        try:
+            os.kill(proc.pid, signal.SIGCONT)
+        except OSError:
+            self._proc = None
+            self._paused = False
+            self._paused_since = None
+            return
+        if self._paused_since is not None and self._started_at is not None:
+            self._started_at += time.monotonic() - self._paused_since
+        self._paused_since = None
+        self._paused = False
 
     def _find_locked(self, track_id):
         try:

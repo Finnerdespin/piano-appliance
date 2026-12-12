@@ -213,6 +213,17 @@ The code is resolved as:
 
 The code itself is never logged.
 
+### Sound effects (SFX)
+
+Short samples in `~/.local/share/piano/sfx/` (`locked.mp3/.wav`,
+`unlocked…`, `wrong_code…`, `button…`/`button_click…`) play through the
+Pi's audio output **even while locked**: a click for any key press, the
+locked/unlocked sounds on PIN transitions (including auto-lock), and the
+wrong-code sound when a full-length PIN attempt while locked is wrong.
+While an SFX plays, the music is ducked (paused) and resumes afterwards
+unless it was already user-paused. SFX playback is best-effort: missing
+files are simply logged (`sfx: no sample for …`).
+
 The pad also **auto-locks after 15 seconds** without any key press or
 release (`PIANO_PAD_AUTOLOCK_SECONDS` overrides the window). Auto-lock
 cancels any armed reset confirmation, returns the keys to dim red and
