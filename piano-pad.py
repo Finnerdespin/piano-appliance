@@ -486,65 +486,6 @@ def spawn_wifi_hotspot():
     return True
 
 
-SFX_DIR = os.environ.get(
-    "PIANO_SFX_DIR", os.path.expanduser("~/.local/share/piano/sfx"))
-_SFX_LOCK = threading.Lock()
-_SFX_EXTS = (".mp3", ".wav")
-
-
-def find_sfx(event):
-    """Path of the sample for an event ('locked', 'button', ...), or None."""
-    names = [event]
-    if event == "button":
-        names.append("button_click")
-    for name in names:
-        for ext in _SFX_EXTS:
-            path = os.path.join(SFX_DIR, name + ext)
-            if os.path.isfile(path):
-                return path
-    return None
-
-
-def play_sfx(event):
-    """Play an SFX sample, ducking (pausing) the music around it.
-
-    Runs detached on a thread; overlapping requests are skipped.  Missing
-    files are logged once per call site event and otherwise harmless.
-    """
-    if not _SFX_LOCK.acquire(blocking=False):
-        return False
-
-    def work():
-        try:
-            path = find_sfx(event)
-            if path is None:
-                log(f"sfx: no sample for '{event}' in {SFX_DIR}")
-                return
-            try:
-                api("/api/music", {"action": "duck"})
-            except Exception:                    # noqa: BLE001 - music optional
-                pass
-            try:
-                subprocess.run(
-                    ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error",
-                     path],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    timeout=20)
-                log(f"sfx: {event} ({os.path.basename(path)})")
-            except (OSError, subprocess.SubprocessError) as exc:
-                log(f"sfx: {event} failed ({exc})")
-            finally:
-                try:
-                    api("/api/music", {"action": "unduck"})
-                except Exception:                # noqa: BLE001
-                    pass
-        finally:
-            _SFX_LOCK.release()
-
-    threading.Thread(target=work, daemon=True).start()
-    return True
-
-
 def execute_factory_reset():
     """POST the factory reset.  Only called after PIN re-entry confirmation."""
     try:
@@ -833,7 +774,6 @@ def daemon():
     last_locked_log = 0.0
     pending_digit = None        # deferred folder selection (digit string)
     pending_digit_at = 0.0
-    code_attempt = ""           # locked PIN submission tracking (wrong-code SFX)
 
     while True:
         now = time.monotonic()
@@ -853,7 +793,6 @@ def daemon():
             write_pad_status(True)
             schedule_lights(True, "auto-locked after 15s idle")
             log(f"auto-locked after {AUTOLOCK_SECONDS:g}s idle")
-            play_sfx("locked")
         if now - last_scan >= 5.0:
             last_scan = now
             present = set()
@@ -929,11 +868,9 @@ def daemon():
                     log(f"key {key} (unmapped)")
 
             if key in DIGIT_KEYS:
-                digit = DIGIT_KEYS[key]
-                entered = (entered + digit)[-len(code):]
+                entered = (entered + DIGIT_KEYS[key])[-len(code):]
                 if entered == code:
                     entered = ""
-                    code_attempt = ""
                     pending_digit = None   # PIN entry wins over folder select
                     if reset_gate.confirm(time.monotonic()):
                         # PIN re-entry after pressing reset: execute, don't lock
@@ -947,26 +884,12 @@ def daemon():
                         write_pad_status(locked)
                         schedule_lights(locked,
                                         "unlocked" if not locked else "locked")
-                        play_sfx("unlocked" if not locked else "locked")
-                elif locked:
-                    # PIN submission while locked: a full-length wrong
-                    # attempt plays the wrong-code sound instead of a click.
-                    code_attempt += digit
-                    if len(code_attempt) >= len(code):
-                        code_attempt = ""
-                        play_sfx("wrong_code")
-                    else:
-                        play_sfx("button")
-                elif not reset_gate.is_pending(time.monotonic()):
+                elif not locked and not reset_gate.is_pending(time.monotonic()):
                     # Unlocked digit: choose folder (deferred, see loop top).
-                    pending_digit = digit
+                    pending_digit = DIGIT_KEYS[key]
                     pending_digit_at = time.monotonic()
-                    play_sfx("button")
-                else:
-                    play_sfx("button")
                 continue
 
-            play_sfx("button")
             act = keymap.get(key)
             if not act:
                 continue

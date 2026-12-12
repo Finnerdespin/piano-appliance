@@ -126,27 +126,6 @@ class MusicPlayerTests(unittest.TestCase):
         snap = player.handle("shuffle")           # toggle off
         self.assertFalse(snap["shuffle"])
 
-    def test_duck_pauses_and_unduck_resumes(self):
-        player, _ = make_player(self)
-        real_kill = music_player.os.kill
-        music_player.os.kill = lambda pid, sig: None
-        self.addCleanup(setattr, music_player.os, "kill", real_kill)
-        first = player.snapshot()["tracks"][0]
-        snap = player.handle("select", first["id"])
-        self.assertTrue(snap["playing"])
-        snap = player.handle("duck")
-        self.assertTrue(snap["paused"])
-        self.assertFalse(snap["playing"])
-        snap = player.handle("unduck")
-        self.assertTrue(snap["playing"])
-        # user-paused player must not be resumed by unduck
-        player.handle("play")                      # pause (user)
-        snap = player.handle("duck")
-        self.assertTrue(snap["paused"])
-        snap = player.handle("unduck")
-        self.assertTrue(snap["paused"])
-        self.assertFalse(snap["playing"])
-
     def test_select_unknown_track_raises(self):
         player, _ = make_player(self)
         with self.assertRaises(ValueError):
@@ -660,20 +639,6 @@ class ResetGateTests(unittest.TestCase):
     def test_hotspot_allowed_only_unlocked(self):
         self.assertFalse(self.pad.hotspot_allowed(True))
         self.assertTrue(self.pad.hotspot_allowed(False))
-
-    def test_find_sfx_prefers_mp3_and_button_click_alias(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        old_dir = self.pad.SFX_DIR
-        self.pad.SFX_DIR = tmp.name
-        self.addCleanup(setattr, self.pad, "SFX_DIR", old_dir)
-        self.assertIsNone(self.pad.find_sfx("locked"))
-        open(os.path.join(tmp.name, "locked.wav"), "wb").close()
-        self.assertTrue(self.pad.find_sfx("locked").endswith("locked.wav"))
-        open(os.path.join(tmp.name, "locked.mp3"), "wb").close()
-        self.assertTrue(self.pad.find_sfx("locked").endswith("locked.mp3"))
-        open(os.path.join(tmp.name, "button_click.mp3"), "wb").close()
-        self.assertTrue(self.pad.find_sfx("button").endswith("button_click.mp3"))
 
     def test_wifi_choice_logic(self):
         choose = self.pad.choose_wifi_command
