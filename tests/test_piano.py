@@ -640,6 +640,21 @@ class ResetGateTests(unittest.TestCase):
         self.assertFalse(self.pad.hotspot_allowed(True))
         self.assertTrue(self.pad.hotspot_allowed(False))
 
+    def test_music_shuffle_handler_toggles_via_api(self):
+        calls = []
+        old_api = self.pad.api
+
+        def fake_api(path, payload=None, method=None):
+            calls.append((path, payload))
+            return {"shuffle": True}
+
+        self.pad.api = fake_api
+        try:
+            self.pad.ACTION_HANDLERS["music_shuffle"]()
+        finally:
+            self.pad.api = old_api
+        self.assertEqual(calls, [("/api/music", {"action": "shuffle"})])
+
     def test_wifi_choice_logic(self):
         choose = self.pad.choose_wifi_command
         self.assertEqual(self.pad.WIFI_SSID, "Hackernet")

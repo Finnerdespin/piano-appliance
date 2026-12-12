@@ -188,7 +188,7 @@ Default bindings (`keymap.json`):
 | `b` | music play/pause | `x` | next track |
 | `+` | start/stop piano | `"` | restart piano |
 | `'` | RESET (confirm by PIN) | `Enter` | power off/on + self-update |
-| `.` `NumLock` | — (unmapped) | | digits 1–9 / 0: folder / all |
+| `.` | shuffle songs on/off | `NumLock` | WiFi hotspot |
 
 While unlocked, digit keys also choose the music folder (see Music): `1`–`9`
 select the 1st–9th folder, `0` plays everything. They still feed the PIN

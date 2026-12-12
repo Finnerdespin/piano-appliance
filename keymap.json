@@ -3,6 +3,7 @@
   "KEY_3": "restart",
   "KEY_4": "reset_defaults",
   "KEY_B": "music_play",
+  "KEY_COMMA": "music_shuffle",
   "KEY_I": "volume_up",
   "KEY_KPSLASH": "music_start",
   "KEY_KPENTER": "power_toggle",

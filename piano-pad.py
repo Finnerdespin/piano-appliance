@@ -337,6 +337,7 @@ ACTION_HANDLERS = {
                            log("music prev")),
     "music_stop": lambda: (api("/api/music", {"action": "stop"}),
                            log("music stop")),
+    "music_shuffle": None,  # filled in below
     "power_toggle": None,  # handled specially in daemon(): works locked/off
 }
 
@@ -357,6 +358,14 @@ def action_volume_switch():
 
 
 ACTION_HANDLERS["volume_switch"] = action_volume_switch
+
+
+def action_music_shuffle():
+    result = api("/api/music", {"action": "shuffle"})
+    log(f"music shuffle {'on' if result.get('shuffle') else 'off'}")
+
+
+ACTION_HANDLERS["music_shuffle"] = action_music_shuffle
 
 
 # Folder selection by digit key: 1-9 select a folder, 0 plays everything.
