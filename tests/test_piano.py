@@ -459,6 +459,16 @@ class A49DisplayTests(unittest.TestCase):
         self.assertTrue(any(frame))
         self.assertNotEqual(frame, a49_display.render_overlay("VOLUME", "66%"))
 
+    def test_hotspot_overlay_messages(self):
+        ov = a49_display.hotspot_overlay
+        self.assertIsNone(ov(None, True))
+        self.assertIsNone(ov(True, True))
+        self.assertIsNone(ov(False, None))
+        self.assertEqual(ov(False, True), ("HOTSPOT", "ACTIVATED"))
+        self.assertEqual(ov(True, False), ("HOTSPOT", "DEACTIVATED"))
+        frame = a49_display.render_overlay(*ov(False, True))
+        self.assertTrue(any(frame))
+
 
 class VolumeModeTests(unittest.TestCase):
     @classmethod
@@ -928,6 +938,19 @@ class WebPowerTests(unittest.TestCase):
         self.assertEqual(web.api_health()["power"], "off")
         web.api_config({"power": "on"})
         self.assertEqual(web.api_health()["power"], "on")
+
+    def test_wifi_hotspot_active_detection(self):
+        web = self.web
+        old_run = web.run
+        try:
+            web.run = lambda *a, **k: (0, "PianoHotspot\nHome\n", "")
+            self.assertTrue(web._wifi_hotspot_active())
+            web.run = lambda *a, **k: (0, "Home\n", "")
+            self.assertFalse(web._wifi_hotspot_active())
+            web.run = lambda *a, **k: (1, "", "")
+            self.assertFalse(web._wifi_hotspot_active())
+        finally:
+            web.run = old_run
 
     def test_api_update_spawns_selfupdate_helper(self):
         web = self.web

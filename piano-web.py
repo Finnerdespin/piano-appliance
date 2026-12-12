@@ -261,6 +261,7 @@ def status():
         "mute": mute,
         "config": cfg,
         "soundfont_name": os.path.basename(cfg.get("soundfont", "")) or "?",
+        "wifi_hotspot": _wifi_hotspot_active(),
         "log": log,
     }
 

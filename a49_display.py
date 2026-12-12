@@ -352,6 +352,13 @@ class Display:
         self._node = None
 
 
+def hotspot_overlay(previous, current):
+    """Overlay for a hotspot state change, or None (incl. first sighting)."""
+    if previous is None or current is None or previous == current:
+        return None
+    return ("HOTSPOT", "ACTIVATED" if current else "DEACTIVATED")
+
+
 def fetch_json(path):
     url = PIANO_URL.rstrip("/") + path
     with urllib.request.urlopen(url, timeout=3) as resp:
@@ -425,6 +432,7 @@ def main(argv):
                 "soundfont": state.get("soundfont_name") or cfg.get("soundfont"),
                 "locked": read_pad_locked(),
                 "volume_mode": cfg.get("volume_mode"),
+                "hotspot": state.get("wifi_hotspot") if state else None,
             }
             if baseline is None:
                 baseline = current
@@ -434,6 +442,10 @@ def main(argv):
                         current["locked"] is not None:
                     new_overlay = ("PAD", "LOCKED" if current["locked"]
                                    else "UNLOCKED")
+                elif hotspot_overlay(baseline["hotspot"],
+                                     current["hotspot"]) is not None:
+                    new_overlay = hotspot_overlay(baseline["hotspot"],
+                                                  current["hotspot"])
                 elif current["volume_mode"] != baseline["volume_mode"] and \
                         current["volume_mode"]:
                     new_overlay = ("VOLUME", str(current["volume_mode"]).upper())
