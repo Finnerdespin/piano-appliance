@@ -636,6 +636,10 @@ class ResetGateTests(unittest.TestCase):
         finally:
             self.pad.WIFI_HELPER_PATH = old
 
+    def test_hotspot_allowed_only_unlocked(self):
+        self.assertFalse(self.pad.hotspot_allowed(True))
+        self.assertTrue(self.pad.hotspot_allowed(False))
+
     def test_wifi_choice_logic(self):
         choose = self.pad.choose_wifi_command
         self.assertEqual(self.pad.WIFI_SSID, "Hackernet")

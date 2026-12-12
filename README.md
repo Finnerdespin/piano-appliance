@@ -292,7 +292,8 @@ SSID `Piano`, password `piano1234` (override in
 `~/.config/piano/wifi.json`), address `10.42.0.1`. It is a plain local
 subnet with no gateway and no internet routing — clients reach
 `piano.local`/`10.42.0.1` directly, which is handy away from any network.
-It works while locked and while the appliance is off; the panel's
+It works while the pad is unlocked (also while the appliance is off);
+the panel's
 *WiFi hotspot* button and the System health readout do the same. Note
 the Pi has one WiFi radio: starting the hotspot may drop a station
 connection (e.g. Hackernet) on the same interface.

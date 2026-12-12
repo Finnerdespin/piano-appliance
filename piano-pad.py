@@ -460,6 +460,11 @@ WIFI_HELPER_PATH = os.environ.get("PIANO_WIFI_HELPER",
                                   "/usr/local/bin/piano-wifi-hotspot")
 
 
+def hotspot_allowed(locked):
+    """The hotspot toggle needs an unlocked pad (unlike power wake)."""
+    return not locked
+
+
 def spawn_wifi_hotspot():
     """Toggle the Pi's local WiFi hotspot via the root helper (detached).
 
@@ -926,8 +931,11 @@ def daemon():
                     spawn_selfupdate()
                 continue
             if act == "wifi_hotspot":
-                # Local WiFi hotspot: works while locked and while the
-                # appliance is off, like the power key.
+                # Local WiFi hotspot: toggle only while unlocked (it may
+                # still be used while the appliance is off).
+                if not hotspot_allowed(locked):
+                    log("hotspot ignored while locked (unlock with PIN first)")
+                    continue
                 stamp = time.monotonic()
                 if stamp - last_action.get(key, 0) < 0.08:
                     continue
