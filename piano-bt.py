@@ -211,10 +211,12 @@ if HAVE_DBUS:
                              out_signature="")
         def NewConnection(self, device, fd, _props):
             try:
-                conn = socket.fromfd(int(fd), socket.AF_BLUETOOTH,
+                raw_fd = fd.take() if hasattr(fd, "take") else int(fd)
+                conn = socket.fromfd(raw_fd, socket.AF_BLUETOOTH,
                                      socket.SOCK_STREAM,
                                      socket.BTPROTO_RFCOMM)
-            except (OSError, ValueError) as exc:
+                os.close(raw_fd)   # fromfd() duplicated it
+            except Exception as exc:                 # noqa: BLE001
                 log(f"bluetooth: bad passed fd ({exc})")
                 return
             threading.Thread(target=handle_client, args=(conn,),
