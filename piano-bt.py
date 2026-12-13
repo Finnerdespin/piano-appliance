@@ -132,7 +132,12 @@ def handle_request(req):
     if cmd == "state":
         return api_call("/api/state")
     if cmd == "music_state":
-        return api_call("/api/music")
+        snap = api_call("/api/music")
+        if req.get("light") and isinstance(snap, dict):
+            # Auto-refresh path: skip the (large) track list over BT.
+            snap = dict(snap)
+            snap["track_count"] = len(snap.pop("tracks", []) or [])
+        return snap
     if cmd == "health":
         return api_call("/api/health")
     if cmd == "pad":

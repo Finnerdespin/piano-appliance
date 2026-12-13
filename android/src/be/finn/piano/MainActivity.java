@@ -40,6 +40,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Piano control over Bluetooth SPP -> the Pi's piano-bt bridge. */
 public class MainActivity extends Activity {
@@ -59,6 +60,7 @@ public class MainActivity extends Activity {
     private String listSignature = "";
     private volatile boolean connected = false;
     private volatile boolean suppressSeek = false;
+    private final AtomicBoolean refreshBusy = new AtomicBoolean(false);
 
     private TextView statusView;
     private TextView songView;
@@ -78,7 +80,7 @@ public class MainActivity extends Activity {
     private final Runnable autoRefresh = new Runnable() {
         @Override public void run() {
             if (connected) refreshAll();
-            ui.postDelayed(this, 5000);
+            ui.postDelayed(this, 15000);
         }
     };
 
@@ -151,12 +153,21 @@ public class MainActivity extends Activity {
         root.addView(stateView, matchWrap());
 
         LinearLayout transport = new LinearLayout(this);
-        transport.addView(button("Prev", v -> musicAction("prev")));
-        transport.addView(button("Play/Pause", v -> musicAction("play")));
-        transport.addView(button("Next", v -> musicAction("next")));
-        transport.addView(button("Restart", v -> musicAction("start")));
+        Button[] tButtons = {
+            button("Prev", v -> musicAction("prev")),
+            button("Play/Pause", v -> musicAction("play")),
+            button("Next", v -> musicAction("next")),
+            button("Restart", v -> musicAction("start")),
+        };
+        for (Button b : tButtons) {
+            b.setTextSize(13);
+            transport.addView(b, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
         shuffleButton = button("Shuffle", v -> musicAction("shuffle"));
-        transport.addView(shuffleButton);
+        shuffleButton.setTextSize(13);
+        transport.addView(shuffleButton, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         root.addView(transport, matchWrap());
 
         masterLabel = new TextView(this);
@@ -345,7 +356,7 @@ public class MainActivity extends Activity {
                 if (success) {
                     setStatus("Connected to " + selectedDevice.getName());
                     toast("Connected to piano");
-                    refreshAll();
+                    refreshAll(false);
                 } else {
                     setStatus("Connection failed. Is the Pi's Bluetooth on "
                             + "(press 23 on the numpad) and paired?");
@@ -379,6 +390,7 @@ public class MainActivity extends Activity {
 
     private void disconnect() {
         connected = false;
+        refreshBusy.set(false);
         try { if (in != null) in.close(); } catch (Exception ignored) { }
         try { if (out != null) out.close(); } catch (Exception ignored) { }
         try { if (socket != null) socket.close(); } catch (Exception ignored) { }
@@ -444,12 +456,27 @@ public class MainActivity extends Activity {
     }
 
     private void refreshAll() {
-        if (!connected) return;
+        refreshAll(true);
+    }
+
+    private void refreshAll(boolean light) {
+        if (!connected || !refreshBusy.compareAndSet(false, true)) return;
         bg.execute(() -> {
-            JSONObject state = sendRequest(req("cmd", "state"));
-            JSONObject music = sendRequest(req("cmd", "music_state"));
-            if (music == null) return;
-            ui.post(() -> applySnapshots(state, music));
+            try {
+                JSONObject state = sendRequest(req("cmd", "state"));
+                JSONObject musicReq = req("cmd", "music_state");
+                if (light) {
+                    try { musicReq.put("light", true); } catch (Exception ignored) { }
+                }
+                JSONObject music = sendRequest(musicReq);
+                if (music != null) {
+                    final JSONObject s = state;
+                    final JSONObject m = music;
+                    ui.post(() -> applySnapshots(s, m));
+                }
+            } finally {
+                refreshBusy.set(false);
+            }
         });
     }
 
@@ -461,7 +488,8 @@ public class MainActivity extends Activity {
                     : (music.optBoolean("paused") ? "PAUSED" : "STOPPED");
             int cur = music.optInt("current", -1);
             JSONArray tracks = music.optJSONArray("tracks");
-            int total = tracks != null ? tracks.length() : 0;
+            int total = tracks != null ? tracks.length()
+                    : music.optInt("track_count", 0);
             String upNext = music.optString("up_next_name", "");
             stateView.setText(mode + (cur >= 0 ? " · " + (cur + 1) + "/" + total : "")
                     + (upNext.isEmpty() ? "" : " · up next: " + upNext)
