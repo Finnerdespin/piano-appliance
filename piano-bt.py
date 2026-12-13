@@ -3,14 +3,17 @@
 
 Runs as a root system service (see deploy/piano-bt.service).  When the
 pad's flag file (~/.config/piano-pad/bt-enabled, toggled by position 23)
-appears, it powers the adapter, makes it discoverable as "Piano",
-registers an SPP service record and listens on RFCOMM channel 22.  The
-Android app (android/) connects over SPP and sends one JSON object per
-line; each request is forwarded to the local piano web API and the JSON
-reply is sent back.  When the flag disappears it stops listening and
-makes the adapter undiscoverable again.
+appears, it powers the adapter, makes it discoverable as "Piano" and
+listens for SPP connections on RFCOMM channel 22 — registering a proper
+SDP service record via BlueZ's D-Bus ProfileManager1 when available
+(so Android's createRfcommSocketToServiceRecord(SPP_UUID) works), and
+falling back to a plain RFCOMM listen socket otherwise.  The Android
+app (android/) sends one JSON object per line; each request is forwarded
+to the local piano web API and the JSON reply is sent back.  When the
+flag disappears it stops listening and makes the adapter
+undiscoverable again.
 
-Standard library only (AF_BLUETOOTH sockets + bluetoothctl/sdptool).
+Standard library only, plus python3-dbus/gi when present (Pi OS default).
 """
 
 import json
@@ -26,10 +29,21 @@ import urllib.request
 
 CHANNEL = 22
 SERVICE_NAME = "Piano"
+SPP_UUID = "00001101-0000-1000-8000-00805f9b34fb"
+PROFILE_PATH = "/be/finn/piano/profile"
 FLAG_NAME = "bt-enabled"
-POLL_SECONDS = 0.5
+POLL_MS = 500
 PIANO_URL = os.environ.get("PIANO_URL", "http://127.0.0.1").rstrip("/")
 MAX_LINE = 64 * 1024
+
+try:
+    import dbus
+    import dbus.mainloop.glib
+    import dbus.service
+    from gi.repository import GLib
+    HAVE_DBUS = True
+except Exception:                                        # noqa: BLE001
+    HAVE_DBUS = False
 
 
 def app_home():
@@ -76,11 +90,6 @@ def adapter_on():
     run_cmd(["bluetoothctl", "pairable", "on"])
     run_cmd(["bluetoothctl", "discoverable-timeout", "0"])
     run_cmd(["bluetoothctl", "discoverable", "on"])
-    # Standard Serial Port Profile record so Android's
-    # createRfcommSocketToServiceRecord(SPP_UUID) can find channel 22.
-    proc = run_cmd(["sdptool", "add", "--channel", str(CHANNEL), "sp"])
-    if proc is not None and proc.returncode != 0:
-        log(f"sdptool add sp rc={proc.returncode} (record may already exist)")
 
 
 def adapter_off():
@@ -145,8 +154,7 @@ def handle_request(req):
 
 
 def handle_client(conn):
-    peer = conn.getpeername() if hasattr(conn, "getpeername") else "?"
-    log(f"bluetooth: client connected ({peer})")
+    log("bluetooth: client connected")
     buf = b""
     try:
         conn.settimeout(120)
@@ -186,68 +194,147 @@ def make_server():
                         socket.BTPROTO_RFCOMM)
     srv.bind(("00:00:00:00:00:00", CHANNEL))
     srv.listen(1)
-    srv.settimeout(POLL_SECONDS)
+    srv.settimeout(0.05)
     return srv
+
+
+if HAVE_DBUS:
+    class _Profile(dbus.service.Object):
+        """BlueZ server profile: bluetoothd hands us accepted sockets."""
+
+        @dbus.service.method("org.bluez.Profile1", in_signature="",
+                             out_signature="")
+        def Release(self):
+            log("bluetooth: profile released by bluetoothd")
+
+        @dbus.service.method("org.bluez.Profile1", in_signature="oha{sv}",
+                             out_signature="")
+        def NewConnection(self, device, fd, _props):
+            try:
+                conn = socket.fromfd(int(fd), socket.AF_BLUETOOTH,
+                                     socket.SOCK_STREAM,
+                                     socket.BTPROTO_RFCOMM)
+            except (OSError, ValueError) as exc:
+                log(f"bluetooth: bad passed fd ({exc})")
+                return
+            threading.Thread(target=handle_client, args=(conn,),
+                             daemon=True).start()
+else:
+    _Profile = None
+
+
+def register_profile():
+    """Register the SPP profile; returns (bus, manager, profile_obj)."""
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SystemBus()
+    profile = _Profile(bus, PROFILE_PATH)
+    manager_obj = bus.get_object("org.bluez", "/org/bluez")
+    manager = dbus.Interface(manager_obj, "org.bluez.ProfileManager1")
+    try:
+        manager.UnregisterProfile(PROFILE_PATH)
+    except Exception:                                    # noqa: BLE001
+        pass
+    options = {
+        "Channel": dbus.UInt16(CHANNEL),
+        "Role": "server",
+        "RequireAuthentication": dbus.Boolean(False),
+        "RequireAuthorization": dbus.Boolean(False),
+        "AutoConnect": dbus.Boolean(False),
+    }
+    manager.RegisterProfile(PROFILE_PATH, SPP_UUID, options)
+    return bus, manager, profile
 
 
 def main():
     stop = {"flag": False}
+    state = {"mode": "off", "server": None, "manager": None, "loop": None}
+
+    def teardown():
+        if state["mode"] == "profile" and state["manager"] is not None:
+            try:
+                state["manager"].UnregisterProfile(PROFILE_PATH)
+            except Exception:                            # noqa: BLE001
+                pass
+        if state["server"] is not None:
+            try:
+                state["server"].close()
+            except OSError:
+                pass
+            state["server"] = None
+        state["mode"] = "off"
+        adapter_off()
+        log("bluetooth: disabled")
+
+    def poll():
+        """GLib timeout (main loop thread): track the enable flag."""
+        if stop["flag"]:
+            loop.quit()
+            return False
+        enabled = os.path.exists(flag_path())
+        if enabled and state["mode"] == "off":
+            adapter_on()
+            if HAVE_DBUS:
+                try:
+                    _bus, manager, _profile = register_profile()
+                    state["manager"] = manager
+                    state["mode"] = "profile"
+                    log(f"bluetooth: SPP profile registered on channel "
+                        f"{CHANNEL} as '{SERVICE_NAME}'")
+                except Exception as exc:                 # noqa: BLE001
+                    log(f"bluetooth: profile registration failed ({exc}); "
+                        "falling back to raw RFCOMM listen")
+                    state["mode"] = "off"
+            if state["mode"] == "off":
+                try:
+                    state["server"] = make_server()
+                    state["mode"] = "socket"
+                    log(f"bluetooth: listening on RFCOMM channel {CHANNEL}")
+                except (OSError, subprocess.SubprocessError) as exc:
+                    log(f"bluetooth: could not start listener ({exc})")
+        elif not enabled and state["mode"] != "off":
+            teardown()
+        if state["mode"] == "socket" and state["server"] is not None:
+            try:
+                conn, _addr = state["server"].accept()
+                threading.Thread(target=handle_client, args=(conn,),
+                                 daemon=True).start()
+            except socket.timeout:
+                pass
+            except OSError as exc:
+                log(f"bluetooth: accept failed ({exc}); restarting listener")
+                try:
+                    state["server"].close()
+                except OSError:
+                    pass
+                state["server"] = None
+                state["mode"] = "off"
+        return True
 
     def on_signal(signum, _frame):
         stop["flag"] = True
+        if state["loop"] is not None:
+            state["loop"].quit()
 
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
 
-    log(f"piano-bt started (flag: {flag_path()})")
-    server = None
-    while not stop["flag"]:
-        enabled = os.path.exists(flag_path())
-        if enabled and server is None:
-            try:
-                adapter_on()
-                server = make_server()
-                log(f"bluetooth: listening on RFCOMM channel {CHANNEL} "
-                    f"as '{SERVICE_NAME}' — pair from the phone app")
-            except (OSError, subprocess.SubprocessError) as exc:
-                log(f"bluetooth: could not start listener ({exc})")
-                server = None
-                time.sleep(3)
-                continue
-        elif not enabled and server is not None:
-            try:
-                server.close()
-            except OSError:
-                pass
-            server = None
-            adapter_off()
-            log("bluetooth: disabled (flag cleared)")
-
-        if server is not None:
-            try:
-                conn, _addr = server.accept()
-            except socket.timeout:
-                continue
-            except OSError as exc:
-                log(f"bluetooth: accept failed ({exc}); restarting listener")
-                try:
-                    server.close()
-                except OSError:
-                    pass
-                server = None
-                continue
-            handle_client(conn)
-            if stop["flag"]:
-                break
-        else:
-            time.sleep(POLL_SECONDS)
-
-    if server is not None:
+    log(f"piano-bt started (flag: {flag_path()}, dbus={'yes' if HAVE_DBUS else 'no'})")
+    if HAVE_DBUS:
+        loop = GLib.MainLoop()
+        state["loop"] = loop
+        GLib.timeout_add(POLL_MS, poll)
         try:
-            server.close()
-        except OSError:
+            loop.run()
+        except KeyboardInterrupt:
             pass
-    adapter_off()
+    else:
+        # Plain polling fallback (no D-Bus profile support installed).
+        while not stop["flag"]:
+            poll()
+            time.sleep(POLL_MS / 1000.0)
+
+    if state["mode"] != "off":
+        teardown()
     log("piano-bt exiting")
     return 0
 
