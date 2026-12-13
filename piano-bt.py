@@ -202,6 +202,50 @@ if HAVE_DBUS:
     _DBUS_BUS = None
     _PROFILE_OBJ = None
     _MANAGER = None
+    _AGENT_OBJ = None
+
+    class _Agent(dbus.service.Object):
+        """Auto-accept pairing agent (Just Works).
+
+        Registered only as a server object; bluetoothd calls these while
+        Bluetooth is enabled from the pad, so a phone can pair without a
+        desktop agent on the headless Pi.
+        """
+
+        @dbus.service.method("org.bluez.Agent1", in_signature="",
+                             out_signature="")
+        def Release(self):
+            log("bluetooth: agent released")
+
+        @dbus.service.method("org.bluez.Agent1", in_signature="o",
+                             out_signature="s")
+        def RequestPinCode(self, device):
+            return "0000"
+
+        @dbus.service.method("org.bluez.Agent1", in_signature="o",
+                             out_signature="u")
+        def RequestPasskey(self, device):
+            return dbus.UInt32(0)
+
+        @dbus.service.method("org.bluez.Agent1", in_signature="ou",
+                             out_signature="")
+        def DisplayPasskey(self, device, passkey):
+            pass
+
+        @dbus.service.method("org.bluez.Agent1", in_signature="ou",
+                             out_signature="")
+        def RequestConfirmation(self, device, passkey):
+            pass  # auto-accept
+
+        @dbus.service.method("org.bluez.Agent1", in_signature="o",
+                             out_signature="")
+        def RequestAuthorization(self, device):
+            pass  # auto-accept
+
+        @dbus.service.method("org.bluez.Agent1", in_signature="",
+                             out_signature="")
+        def Cancel(self):
+            pass
 
     class _Profile(dbus.service.Object):
         """BlueZ server profile: bluetoothd hands us accepted sockets."""
@@ -236,13 +280,21 @@ def register_profile():
     creating a second handler for the same path raises, which broke
     re-enabling Bluetooth after the first toggle-off.
     """
-    global _DBUS_BUS, _PROFILE_OBJ, _MANAGER
+    global _DBUS_BUS, _PROFILE_OBJ, _MANAGER, _AGENT_OBJ
     if _DBUS_BUS is None:
         dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
         _DBUS_BUS = dbus.SystemBus()
         _PROFILE_OBJ = _Profile(_DBUS_BUS, PROFILE_PATH)
         manager_obj = _DBUS_BUS.get_object("org.bluez", "/org/bluez")
         _MANAGER = dbus.Interface(manager_obj, "org.bluez.ProfileManager1")
+        _AGENT_OBJ = _Agent(_DBUS_BUS, "/be/finn/piano/agent")
+        agent_manager = dbus.Interface(manager_obj, "org.bluez.AgentManager1")
+        try:
+            agent_manager.RegisterAgent("/be/finn/piano/agent",
+                                        "NoInputNoOutput")
+            agent_manager.RequestDefaultAgent("/be/finn/piano/agent")
+        except Exception as exc:                         # noqa: BLE001
+            log(f"bluetooth: agent registration failed ({exc})")
     bus, manager, profile = _DBUS_BUS, _MANAGER, _PROFILE_OBJ
     try:
         manager.UnregisterProfile(PROFILE_PATH)
