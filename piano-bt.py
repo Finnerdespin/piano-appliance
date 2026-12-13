@@ -69,7 +69,10 @@ def run_cmd(args, timeout=10):
 def adapter_on():
     run_cmd(["rfkill", "unblock", "bluetooth"])
     run_cmd(["bluetoothctl", "power", "on"])
-    run_cmd(["bluetoothctl", "set-alias", SERVICE_NAME])
+    # bluetoothctl set-alias wants a selected device on this BlueZ build;
+    # set the Adapter1 Alias property over D-Bus instead.
+    run_cmd(["busctl", "set-property", "org.bluez", "/org/bluez/hci0",
+             "org.bluez.Adapter1", "Alias", "s", SERVICE_NAME])
     run_cmd(["bluetoothctl", "pairable", "on"])
     run_cmd(["bluetoothctl", "discoverable-timeout", "0"])
     run_cmd(["bluetoothctl", "discoverable", "on"])
@@ -181,7 +184,7 @@ def handle_client(conn):
 def make_server():
     srv = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM,
                         socket.BTPROTO_RFCOMM)
-    srv.bind(("", CHANNEL))
+    srv.bind(("00:00:00:00:00:00", CHANNEL))
     srv.listen(1)
     srv.settimeout(POLL_SECONDS)
     return srv
