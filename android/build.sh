@@ -26,7 +26,7 @@ mkdir -p "$BUILD/dex"
 
 "$BT/zipalign" -p -f 4 "$BUILD/unsigned.apk" "$BUILD/aligned.apk"
 
-KEYSTORE="$BUILD/debug.keystore"
+KEYSTORE="debug.keystore"
 if [[ ! -f "$KEYSTORE" ]]; then
   keytool -genkeypair -keystore "$KEYSTORE" -alias androiddebugkey \
     -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US" \

@@ -199,6 +199,10 @@ def make_server():
 
 
 if HAVE_DBUS:
+    _DBUS_BUS = None
+    _PROFILE_OBJ = None
+    _MANAGER = None
+
     class _Profile(dbus.service.Object):
         """BlueZ server profile: bluetoothd hands us accepted sockets."""
 
