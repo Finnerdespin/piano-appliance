@@ -15,8 +15,10 @@ mkdir -p "$BUILD/classes" "$BUILD/dex" "$BUILD/gen"
 find src -name '*.java' > "$BUILD/sources.txt"
 javac --release 8 -cp "$PLATFORM_JAR" -d "$BUILD/classes" @"$BUILD/sources.txt"
 
+"$BT/aapt2" compile --dir res -o "$BUILD/res.zip"
 "$BT/aapt2" link -o "$BUILD/unsigned.apk" -I "$PLATFORM_JAR" \
-  --manifest AndroidManifest.xml --java "$BUILD/gen" --auto-add-overlay
+  --manifest AndroidManifest.xml "$BUILD/res.zip" \
+  --java "$BUILD/gen" --auto-add-overlay
 
 jar cf "$BUILD/classes.jar" -C "$BUILD/classes" .
 mkdir -p "$BUILD/dex"

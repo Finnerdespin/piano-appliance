@@ -299,6 +299,23 @@ internet-less hotspot on `10.42.0.1`.) Note
 the Pi has one WiFi radio: starting the hotspot may drop a station
 connection (e.g. Hackernet) on the same interface.
 
+### Phone app
+
+`android/` is a dependency-free Android app (plain Java, no Gradle) with a
+dark gold-on-black control surface. It auto-connects to the bonded
+`Piano` device and shows now playing with an interpolated progress bar,
+transport (restart / previous / play-pause / next / shuffle), master and
+music volume, power and service restarts behind confirm dialogs, and the
+music library with search plus folder chips. The header pill connects or
+disconnects; the connect screen lists paired devices and explains the
+pad's key 23.
+
+Build it with `android/build.sh` (needs JDK, Android SDK platform 34 and
+build-tools; outputs `android/build/piano.apk`), then
+`adb install -r android/build/piano.apk`. The signing key
+`android/debug.keystore` is gitignored: keep it around so upgrades install
+over the previous version.
+
 ### Music transport
 
 When unlocked, the four keys in row 2 (positions 5–8) control the player —

@@ -2,30 +2,56 @@ package be.finn.piano;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothSocket;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.AdapterView;
-import android.widget.ArrayAdapter;
-import android.widget.Button;
+import android.widget.BaseAdapter;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.ScrollView;
 import android.widget.SeekBar;
-import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -37,329 +63,1244 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Piano control over Bluetooth SPP -> the Pi's piano-bt bridge. */
+/**
+ * Piano remote control over Bluetooth SPP to the Pi's piano-bt bridge.
+ * Dark, single-screen control surface: now playing, transport, volumes,
+ * power and the music library.
+ */
 public class MainActivity extends Activity {
     private static final String TAG = "PianoBT";
     private static final UUID SPP_UUID =
             UUID.fromString("00001101-0000-1000-8000-00805f9b34fb");
     private static final int RFCOMM_CHANNEL = 22;
+    private static final int PAIR_REQUEST = 7;
+
+    // Palette
+    private static final int BG_TOP = 0xFF13151C;
+    private static final int BG_BOTTOM = 0xFF090A0D;
+    private static final int SURFACE = 0xFF171922;
+    private static final int SURFACE_HIGH = 0xFF20232D;
+    private static final int STROKE = 0xFF2A2E3A;
+    private static final int TEXT = 0xFFF3F1EB;
+    private static final int MUTED = 0xFF8B90A0;
+    private static final int ACCENT = 0xFFE8B04B;
+    private static final int ACCENT_INK = 0xFF17120A;
+    private static final int SUCCESS = 0xFF5FD39A;
+    private static final int PAUSED_BLUE = 0xFF9FC4FF;
 
     private final ExecutorService bg = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private final AtomicBoolean refreshBusy = new AtomicBoolean(false);
 
     private BluetoothAdapter adapter;
     private BluetoothSocket socket;
     private BufferedReader in;
     private BufferedWriter out;
     private BluetoothDevice selectedDevice;
-    private String listSignature = "";
+    private final List<BluetoothDevice> devices = new ArrayList<>();
     private volatile boolean connected = false;
-    private volatile boolean suppressSeek = false;
-    private final AtomicBoolean refreshBusy = new AtomicBoolean(false);
+    private volatile boolean connecting = false;
+    private boolean autoConnectAttempted = false;
+    private boolean receiverRegistered = false;
 
-    private TextView statusView;
-    private TextView songView;
-    private TextView stateView;
-    private Button connectButton;
-    private Button shuffleButton;
-    private Button powerButton;
+    // Chrome
+    private View statusDot;
+    private TextView statusText;
+    private TextView connectPill;
+    private ScrollView connectScroll;
+    private LinearLayout controlPanel;
+    private LinearLayout deviceBox;
+    private LinearLayout chipRow;
+
+    // Now playing
+    private TextView statePill;
+    private TextView counterView;
+    private TextView songTitle;
+    private TextView songFolder;
+    private TextView elapsedText;
+    private TextView durationText;
+    private TextView upNextView;
+    private ProgressView progressView;
+    private IconView playIcon;
+    private FrameLayout shuffleButton;
+    private IconView shuffleIcon;
+
+    // Mixer and system
+    private TextView masterValue;
+    private TextView musicValue;
     private SeekBar masterSeek;
     private SeekBar musicSeek;
-    private TextView masterLabel;
-    private TextView musicLabel;
-    private Spinner deviceSpinner;
-    private ListView trackList;
-    private final List<BluetoothDevice> devices = new ArrayList<>();
-    private final List<Integer> trackIds = new ArrayList<>();
+    private TextView powerButton;
+    private boolean suppressSeek = false;
 
-    private final Runnable autoRefresh = new Runnable() {
-        @Override public void run() {
-            if (connected) refreshAll();
-            ui.postDelayed(this, 15000);
-        }
-    };
+    // Library
+    private TextView libraryCount;
+    private EditText searchBox;
+    private ListView trackList;
+    private TextView emptyView;
+    private TrackAdapter trackAdapter;
+
+    // Data
+    private final List<Track> allTracks = new ArrayList<>();
+    private final List<Track> shownTracks = new ArrayList<>();
+    private final List<Playlist> playlists = new ArrayList<>();
+    private String playlistsSignature = "";
+    private String playlist = null;      // null = all tracks
+    private String searchQuery = "";
+    private Integer currentId = null;
+    private int currentIndex = -1;
+    private boolean playing = false;
+    private boolean paused = false;
+    private boolean shuffleOn = false;
+    private boolean powerOff = false;
+    private int totalTracks = 0;
+    private long baseElapsedMs = 0;
+    private long baseAt = 0;
+    private long lastRefreshAt = 0;
+    private int durationMs = 0;
+
+    // ------------------------------------------------------------ lifecycle
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        getWindow().setStatusBarColor(0xFF0B0C10);
+        getWindow().setNavigationBarColor(0xFF0B0C10);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
         BluetoothManager bm = (BluetoothManager) getSystemService(BLUETOOTH_SERVICE);
         adapter = bm != null ? bm.getAdapter() : null;
+
         buildUi();
         requestBtPermissions();
         refreshDevices();
-        ui.postDelayed(autoRefresh, 5000);
+        ui.postDelayed(this::maybeAutoConnect, 900);
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (!receiverRegistered) {
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
+            filter.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
+            registerReceiver(btReceiver, filter);
+            receiverRegistered = true;
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (!connected && !connecting) {
+            refreshDevices();
+            ui.postDelayed(this::maybeAutoConnect, 500);
+        } else if (connected) {
+            refreshAll(true);
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        if (receiverRegistered) {
+            try {
+                unregisterReceiver(btReceiver);
+            } catch (IllegalArgumentException ignored) {
+                // already gone
+            }
+            receiverRegistered = false;
+        }
+        super.onStop();
     }
 
     @Override
     protected void onDestroy() {
-        disconnect();
+        closeLink();
         bg.shutdownNow();
+        ui.removeCallbacksAndMessages(null);
         super.onDestroy();
     }
 
-    // ------------------------------------------------------------------ UI
+    private final BroadcastReceiver btReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            refreshDevices();
+            if (!connected && !connecting) {
+                ui.postDelayed(MainActivity.this::maybeAutoConnect, 800);
+            }
+        }
+    };
 
-    private LinearLayout.LayoutParams matchWrap() {
-        return new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
+    // --------------------------------------------------------------- helpers
+
+    private int dpi(float dp) {
+        return Math.round(dp * getResources().getDisplayMetrics().density);
     }
 
-    private Button button(String text, View.OnClickListener cb) {
-        Button b = new Button(this);
-        b.setText(text);
-        b.setOnClickListener(cb);
-        return b;
+    private GradientDrawable rounded(int color, float radiusDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(color);
+        g.setCornerRadius(dpi(radiusDp));
+        return g;
     }
+
+    private GradientDrawable strokeBox(int fill, int stroke, float radiusDp) {
+        GradientDrawable g = rounded(fill, radiusDp);
+        g.setStroke(dpi(1), stroke);
+        return g;
+    }
+
+    private GradientDrawable circle(int color) {
+        GradientDrawable g = new GradientDrawable();
+        g.setShape(GradientDrawable.OVAL);
+        g.setColor(color);
+        return g;
+    }
+
+    private GradientDrawable ring(int color) {
+        GradientDrawable g = new GradientDrawable();
+        g.setShape(GradientDrawable.OVAL);
+        g.setColor(Color.TRANSPARENT);
+        g.setStroke(dpi(1.5f), color);
+        return g;
+    }
+
+    private Drawable pressable(Drawable base) {
+        return new RippleDrawable(ColorStateList.valueOf(0x26FFFFFF), base, null);
+    }
+
+    private TextView text(String s, float sizeSp, int color, boolean medium) {
+        TextView v = new TextView(this);
+        v.setText(s);
+        v.setTextSize(sizeSp);
+        v.setTextColor(color);
+        v.setTypeface(Typeface.create(
+                medium ? "sans-serif-medium" : "sans-serif", Typeface.NORMAL));
+        v.setIncludeFontPadding(false);
+        return v;
+    }
+
+    private TextView eyebrow(String s) {
+        TextView v = text(s, 9.5f, ACCENT, true);
+        v.setLetterSpacing(0.22f);
+        return v;
+    }
+
+    private LinearLayout column() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.VERTICAL);
+        return l;
+    }
+
+    private LinearLayout row() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.HORIZONTAL);
+        l.setGravity(Gravity.CENTER_VERTICAL);
+        return l;
+    }
+
+    private View spacer() {
+        View v = new View(this);
+        v.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1f));
+        return v;
+    }
+
+    private void add(LinearLayout parent, View child, int width, int height) {
+        add(parent, child, width, height, 0, 0, 0, 0);
+    }
+
+    private void add(LinearLayout parent, View child, int width, int height,
+                     float left, float top, float right, float bottom) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(width, height);
+        p.setMargins(dpi(left), dpi(top), dpi(right), dpi(bottom));
+        parent.addView(child, p);
+    }
+
+    private void haptic(View v) {
+        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+    }
+
+    private void toast(String message) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+    }
+
+    // -------------------------------------------------------------- build UI
 
     private void buildUi() {
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(24, 24, 24, 24);
+        LinearLayout root = column();
+        root.setBackground(new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{BG_TOP, BG_BOTTOM}));
 
-        TextView title = new TextView(this);
-        title.setText("Piano");
-        title.setTextSize(28);
-        root.addView(title, matchWrap());
+        root.addView(buildHeader(), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        View divider = new View(this);
+        divider.setBackgroundColor(0xFF1B1E27);
+        root.addView(divider, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dpi(1)));
 
-        statusView = new TextView(this);
-        statusView.setText("Not connected. Press 23 on the numpad, pair "
-                + "\"Piano\" in Android Bluetooth settings, then Connect.");
-        root.addView(statusView, matchWrap());
+        FrameLayout content = new FrameLayout(this);
+        root.addView(content, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        deviceSpinner = new Spinner(this);
-        root.addView(deviceSpinner, matchWrap());
+        connectScroll = new ScrollView(this);
+        connectScroll.setFillViewport(true);
+        connectScroll.setClipToPadding(false);
+        connectScroll.addView(buildConnectPanel(),
+                new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        LinearLayout row1 = new LinearLayout(this);
-        connectButton = button("Connect", v -> toggleConnection());
-        Button devicesButton = button("Devices", v -> refreshDevices());
-        Button refreshButton = button("Refresh", v -> refreshAll());
-        row1.addView(connectButton);
-        row1.addView(devicesButton);
-        row1.addView(refreshButton);
-        root.addView(row1, matchWrap());
-
-        songView = new TextView(this);
-        songView.setText("No track selected.");
-        songView.setTextSize(18);
-        root.addView(songView, matchWrap());
-
-        stateView = new TextView(this);
-        root.addView(stateView, matchWrap());
-
-        LinearLayout transport = new LinearLayout(this);
-        Button[] tButtons = {
-            button("Prev", v -> musicAction("prev")),
-            button("Play/Pause", v -> musicAction("play")),
-            button("Next", v -> musicAction("next")),
-            button("Restart", v -> musicAction("start")),
-        };
-        for (Button b : tButtons) {
-            b.setTextSize(13);
-            transport.addView(b, new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        }
-        shuffleButton = button("Shuffle", v -> musicAction("shuffle"));
-        shuffleButton.setTextSize(13);
-        transport.addView(shuffleButton, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        root.addView(transport, matchWrap());
-
-        masterLabel = new TextView(this);
-        masterLabel.setText("Master volume");
-        root.addView(masterLabel, matchWrap());
-        masterSeek = new SeekBar(this);
-        masterSeek.setMax(100);
-        masterSeek.setOnSeekBarChangeListener(seekListener(true));
-        root.addView(masterSeek, matchWrap());
-
-        musicLabel = new TextView(this);
-        musicLabel.setText("Music volume");
-        root.addView(musicLabel, matchWrap());
-        musicSeek = new SeekBar(this);
-        musicSeek.setMax(100);
-        musicSeek.setOnSeekBarChangeListener(seekListener(false));
-        root.addView(musicSeek, matchWrap());
-
-        LinearLayout row3 = new LinearLayout(this);
-        powerButton = button("Power off", v -> bg.execute(() -> {
-            JSONObject r = sendRequest(req("cmd", "power", "action", "toggle"));
-            ui.post(() -> {
-                if (r != null) toast("Power: " + r.optString("power", "?"));
-                refreshAll();
-            });
-        }));
-        row3.addView(powerButton);
-        row3.addView(button("Restart piano", v -> bg.execute(() -> {
-            sendRequest(req("cmd", "service", "action", "restart"));
-            ui.post(() -> toast("Piano restarting…"));
-        })));
-        root.addView(row3, matchWrap());
-
-        TextView tracksTitle = new TextView(this);
-        tracksTitle.setText("Tracks (tap to play)");
-        root.addView(tracksTitle, matchWrap());
-
-        trackList = new ListView(this);
-        trackList.setOnItemClickListener((AdapterView<?> parent, View view,
-                                          int pos, long id) -> {
-            if (pos < trackIds.size()) {
-                int trackId = trackIds.get(pos);
-                bg.execute(() -> {
-                    sendMusic("select", trackId, null);
-                    ui.post(new Runnable() {
-                        @Override public void run() { refreshAll(); }
-                    });
-                });
-            }
-        });
-        LinearLayout.LayoutParams listParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        root.addView(trackList, listParams);
+        controlPanel = buildControlPanel();
+        content.addView(connectScroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        content.addView(controlPanel, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
 
         setContentView(root);
+        showConnected(false);
+    }
+
+    private LinearLayout buildHeader() {
+        LinearLayout header = row();
+        header.setPadding(dpi(20), dpi(12), dpi(20), dpi(10));
+
+        LinearLayout titles = column();
+        titles.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView wordmark = text("PIANO", 19, TEXT, true);
+        wordmark.setLetterSpacing(0.30f);
+        titles.addView(wordmark);
+
+        LinearLayout statusRow = row();
+        statusDot = new View(this);
+        statusDot.setBackground(circle(0xFF5A6070));
+        statusRow.addView(statusDot, new LinearLayout.LayoutParams(
+                dpi(7), dpi(7)));
+        statusText = text("OFFLINE", 9.5f, MUTED, true);
+        statusText.setLetterSpacing(0.14f);
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        statusLp.setMargins(dpi(7), 0, 0, 0);
+        statusRow.addView(statusText, statusLp);
+        LinearLayout.LayoutParams titlesLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        titlesLp.setMargins(0, dpi(4), 0, 0);
+        titles.addView(statusRow, titlesLp);
+
+        header.addView(titles);
+
+        connectPill = text("CONNECT", 11, ACCENT_INK, true);
+        connectPill.setLetterSpacing(0.14f);
+        connectPill.setGravity(Gravity.CENTER);
+        connectPill.setPadding(dpi(18), dpi(11), dpi(18), dpi(11));
+        connectPill.setOnClickListener(v -> {
+            haptic(v);
+            toggleConnection();
+        });
+        header.addView(connectPill);
+        return header;
+    }
+
+    // ------------------------------------------------------------ connect UI
+
+    private LinearLayout buildConnectPanel() {
+        LinearLayout panel = column();
+        panel.setPadding(dpi(20), dpi(12), dpi(20), dpi(28));
+
+        LinearLayout hero = column();
+        GradientDrawable heroBg = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{0xFF1D2029, 0xFF141620});
+        heroBg.setCornerRadius(dpi(24));
+        heroBg.setStroke(dpi(1), 0xFF2B2F3A);
+        hero.setBackground(heroBg);
+        hero.setPadding(dpi(20), dpi(18), dpi(20), dpi(20));
+
+        LinearLayout heroTop = row();
+        heroTop.addView(eyebrow("REMOTE CONTROL"));
+        heroTop.addView(spacer());
+        TextView keycap = text("23", 15, ACCENT, true);
+        keycap.setGravity(Gravity.CENTER);
+        keycap.setBackground(strokeBox(0xFF23262F, 0xFF5B4A28, 12));
+        heroTop.addView(keycap, new LinearLayout.LayoutParams(dpi(44), dpi(40)));
+        hero.addView(heroTop);
+
+        TextView heroTitle = text("Piano,\nfrom your phone.", 25, TEXT, true);
+        heroTitle.setLineSpacing(dpi(2), 1f);
+        add(hero, heroTitle, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 14, 0, 0);
+
+        TextView heroBody = text("Unlock the pad and press 23 to switch on "
+                + "Bluetooth. Pair \u201cPiano\u201d once, then connect \u2014 now "
+                + "playing, transport, volume and power are all here.",
+                12.5f, MUTED, false);
+        heroBody.setLineSpacing(dpi(3), 1f);
+        add(hero, heroBody, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 10, 0, 0);
+        add(panel, hero, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+
+        LinearLayout devicesCard = column();
+        devicesCard.setBackground(rounded(SURFACE, 20));
+        devicesCard.setPadding(dpi(16), dpi(14), dpi(16), dpi(14));
+        add(panel, devicesCard, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 14, 0, 0);
+
+        LinearLayout devicesHead = row();
+        devicesHead.addView(eyebrow("PAIRED DEVICES"));
+        devicesHead.addView(spacer());
+        TextView refresh = text("REFRESH", 9.5f, ACCENT, true);
+        refresh.setLetterSpacing(0.14f);
+        refresh.setPadding(dpi(8), dpi(4), dpi(8), dpi(4));
+        refresh.setOnClickListener(v -> {
+            haptic(v);
+            refreshDevices();
+        });
+        devicesHead.addView(refresh);
+        devicesCard.addView(devicesHead);
+
+        deviceBox = column();
+        add(devicesCard, deviceBox, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 12, 0, 0);
+
+        TextView connectPrimary = text("CONNECT TO PIANO", 12, ACCENT_INK, true);
+        connectPrimary.setLetterSpacing(0.16f);
+        connectPrimary.setGravity(Gravity.CENTER);
+        connectPrimary.setBackground(pressable(rounded(ACCENT, 16)));
+        connectPrimary.setOnClickListener(v -> {
+            haptic(v);
+            toggleConnection();
+        });
+        add(panel, connectPrimary, ViewGroup.LayoutParams.MATCH_PARENT,
+                dpi(54), 0, 18, 0, 0);
+
+        TextView hint = text("The pad's key 23 also turns Bluetooth off again.",
+                11, MUTED, false);
+        hint.setGravity(Gravity.CENTER);
+        add(panel, hint, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 12, 0, 0);
+        return panel;
+    }
+
+    private void renderDevices() {
+        if (deviceBox == null) return;
+        deviceBox.removeAllViews();
+        if (devices.isEmpty()) {
+            TextView empty = text(hasBtPermission()
+                    ? "Nothing paired yet. Pair \u201cPiano\u201d in Android "
+                      + "Bluetooth settings, then refresh."
+                    : "Bluetooth access is needed to list paired devices.",
+                    12, MUTED, false);
+            empty.setLineSpacing(dpi(2), 1f);
+            add(deviceBox, empty, ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 2, 0, 6);
+
+            TextView open = text("OPEN BLUETOOTH SETTINGS", 10, ACCENT, true);
+            open.setLetterSpacing(0.12f);
+            open.setPadding(dpi(2), dpi(8), dpi(2), dpi(6));
+            open.setOnClickListener(v -> {
+                haptic(v);
+                openBluetoothSettings();
+            });
+            deviceBox.addView(open);
+            return;
+        }
+
+        for (BluetoothDevice device : devices) {
+            boolean selected = selectedDevice != null
+                    && device.getAddress().equals(selectedDevice.getAddress());
+            LinearLayout deviceRow = row();
+            deviceRow.setBackground(pressable(selected
+                    ? strokeBox(0x1FE8B04B, ACCENT, 14)
+                    : rounded(SURFACE_HIGH, 14)));
+            deviceRow.setPadding(dpi(14), dpi(11), dpi(14), dpi(11));
+
+            LinearLayout names = column();
+            names.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            TextView name = text(deviceName(device), 13.5f,
+                    selected ? TEXT : 0xFFCFD3DE, true);
+            name.setMaxLines(1);
+            TextView address = text(device.getAddress(), 9.5f, MUTED, false);
+            address.setLetterSpacing(0.08f);
+            names.addView(name);
+            LinearLayout.LayoutParams addressLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            addressLp.setMargins(0, dpi(3), 0, 0);
+            names.addView(address, addressLp);
+            deviceRow.addView(names);
+
+            View dot = new View(this);
+            dot.setBackground(selected ? circle(ACCENT) : ring(0xFF454B5A));
+            deviceRow.addView(dot, new LinearLayout.LayoutParams(dpi(12), dpi(12)));
+
+            deviceRow.setOnClickListener(v -> {
+                haptic(v);
+                selectedDevice = device;
+                renderDevices();
+                updateChrome();
+            });
+            add(deviceBox, deviceRow, ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 0, 0, 8);
+        }
+    }
+
+    // ------------------------------------------------------------ control UI
+
+    private LinearLayout buildControlPanel() {
+        LinearLayout panel = column();
+        panel.setPadding(dpi(20), dpi(2), dpi(20), 0);
+
+        LinearLayout card = column();
+        card.setBackground(rounded(SURFACE, 22));
+        card.setPadding(dpi(18), dpi(16), dpi(18), dpi(14));
+
+        LinearLayout top = row();
+        statePill = text("STOPPED", 9.5f, MUTED, true);
+        statePill.setLetterSpacing(0.18f);
+        statePill.setGravity(Gravity.CENTER);
+        statePill.setPadding(dpi(9), dpi(4), dpi(9), dpi(4));
+        statePill.setBackground(rounded(0x14FFFFFF, 8));
+        top.addView(statePill);
+        top.addView(spacer());
+        counterView = text("0 TRACKS", 10, MUTED, true);
+        counterView.setLetterSpacing(0.08f);
+        top.addView(counterView);
+        card.addView(top);
+
+        songTitle = text("Nothing playing", 20, MUTED, true);
+        songTitle.setMaxLines(2);
+        songTitle.setEllipsize(TextUtils.TruncateAt.END);
+        songTitle.setLineSpacing(dpi(2), 1f);
+        add(card, songTitle, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 12, 0, 0);
+
+        songFolder = text("", 11, MUTED, false);
+        songFolder.setMaxLines(1);
+        songFolder.setEllipsize(TextUtils.TruncateAt.END);
+        add(card, songFolder, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 4, 0, 0);
+
+        progressView = new ProgressView(this);
+        add(card, progressView, ViewGroup.LayoutParams.MATCH_PARENT,
+                dpi(4), 0, 14, 0, 0);
+
+        LinearLayout times = row();
+        elapsedText = text("0:00", 10, MUTED, true);
+        durationText = text("--:--", 10, MUTED, true);
+        times.addView(elapsedText);
+        times.addView(spacer());
+        times.addView(durationText);
+        add(card, times, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 7, 0, 0);
+
+        upNextView = text("", 10, MUTED, false);
+        upNextView.setLetterSpacing(0.05f);
+        upNextView.setMaxLines(1);
+        upNextView.setEllipsize(TextUtils.TruncateAt.END);
+        add(card, upNextView, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 7, 0, 0);
+
+        panel.addView(card, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout transport = row();
+        transport.setGravity(Gravity.CENTER);
+        add(panel, transport, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 12, 0, 0);
+
+        add(transport, iconButton(IconView.RESTART, 44, false,
+                v -> musicAction("start")), dpi(44), dpi(44), 0, 0, 12, 0);
+        add(transport, iconButton(IconView.PREV, 54, false,
+                v -> musicAction("prev")), dpi(54), dpi(54), 0, 0, 12, 0);
+
+        FrameLayout playButton = new FrameLayout(this);
+        playButton.setBackground(pressable(circle(ACCENT)));
+        playIcon = new IconView(this);
+        playIcon.set(IconView.PLAY, ACCENT_INK);
+        playButton.addView(playIcon, new FrameLayout.LayoutParams(
+                dpi(30), dpi(30), Gravity.CENTER));
+        playButton.setOnClickListener(v -> {
+            haptic(v);
+            musicAction("play");
+        });
+        add(transport, playButton, dpi(72), dpi(72), 0, 0, 12, 0);
+
+        add(transport, iconButton(IconView.NEXT, 54, false,
+                v -> musicAction("next")), dpi(54), dpi(54), 0, 0, 12, 0);
+
+        shuffleButton = new FrameLayout(this);
+        shuffleButton.setBackground(pressable(circle(SURFACE_HIGH)));
+        shuffleIcon = new IconView(this);
+        shuffleIcon.set(IconView.SHUFFLE, MUTED);
+        shuffleButton.addView(shuffleIcon, new FrameLayout.LayoutParams(
+                dpi(20), dpi(20), Gravity.CENTER));
+        shuffleButton.setOnClickListener(v -> {
+            haptic(v);
+            musicAction("shuffle");
+        });
+        add(transport, shuffleButton, dpi(44), dpi(44));
+
+        LinearLayout volume = column();
+        volume.setBackground(rounded(SURFACE, 20));
+        volume.setPadding(dpi(16), dpi(6), dpi(16), dpi(8));
+        add(panel, volume, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 14, 0, 0);
+
+        volume.addView(volumeRow("MASTER", true));
+        View separator = new View(this);
+        separator.setBackgroundColor(0xFF232733);
+        add(volume, separator, ViewGroup.LayoutParams.MATCH_PARENT,
+                dpi(1), 0, 2, 0, 2);
+        volume.addView(volumeRow("MUSIC", false));
+
+        LinearLayout system = row();
+        powerButton = text("POWER OFF", 10.5f, MUTED, true);
+        powerButton.setLetterSpacing(0.14f);
+        powerButton.setGravity(Gravity.CENTER);
+        powerButton.setBackground(pressable(strokeBox(0x00000000, STROKE, 14)));
+        powerButton.setOnClickListener(v -> {
+            haptic(v);
+            onPowerClick();
+        });
+        LinearLayout.LayoutParams powerLp = new LinearLayout.LayoutParams(
+                0, dpi(46), 1f);
+        powerLp.setMargins(0, 0, dpi(8), 0);
+        system.addView(powerButton, powerLp);
+
+        TextView restart = text("RESTART PIANO", 10.5f, MUTED, true);
+        restart.setLetterSpacing(0.14f);
+        restart.setGravity(Gravity.CENTER);
+        restart.setBackground(pressable(strokeBox(0x00000000, STROKE, 14)));
+        restart.setOnClickListener(v -> {
+            haptic(v);
+            onRestartClick();
+        });
+        system.addView(restart, new LinearLayout.LayoutParams(0, dpi(46), 1f));
+        add(panel, system, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 10, 0, 0);
+
+        LinearLayout libraryHead = row();
+        libraryHead.addView(eyebrow("LIBRARY"));
+        libraryHead.addView(spacer());
+        libraryCount = text("0 tracks", 10.5f, MUTED, false);
+        libraryHead.addView(libraryCount);
+        add(libraryHead, iconButton(IconView.REFRESH, 32, false,
+                v -> refreshAll(false)), dpi(32), dpi(32), 8, 0, 0, 0);
+        add(panel, libraryHead, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 14, 0, 0);
+
+        FrameLayout searchWrap = new FrameLayout(this);
+        searchWrap.setBackground(rounded(SURFACE_HIGH, 14));
+        searchBox = new EditText(this);
+        searchBox.setHint("Search tracks");
+        searchBox.setHintTextColor(0xFF6F7484);
+        searchBox.setTextColor(TEXT);
+        searchBox.setTextSize(13.5f);
+        searchBox.setSingleLine(true);
+        searchBox.setInputType(InputType.TYPE_CLASS_TEXT);
+        searchBox.setBackground(null);
+        searchBox.setPadding(dpi(14), dpi(11), dpi(14), dpi(11));
+        searchBox.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void afterTextChanged(Editable s) {
+                searchQuery = s.toString();
+                rebuildShown();
+                scrollLibraryTop();
+            }
+        });
+        searchWrap.addView(searchBox, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        add(panel, searchWrap, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 10, 0, 0);
+
+        HorizontalScrollView chipsScroll = new HorizontalScrollView(this);
+        chipsScroll.setHorizontalScrollBarEnabled(false);
+        chipsScroll.setClipToPadding(false);
+        chipRow = row();
+        chipsScroll.addView(chipRow, new HorizontalScrollView.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        add(panel, chipsScroll, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 10, 0, 0);
+
+        FrameLayout listWrap = new FrameLayout(this);
+        LinearLayout.LayoutParams listLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        listLp.setMargins(0, dpi(6), 0, 0);
+        panel.addView(listWrap, listLp);
+
+        trackList = new ListView(this);
+        trackList.setDivider(new ColorDrawable(0x14FFFFFF));
+        trackList.setDividerHeight(dpi(1));
+        trackList.setSelector(new ColorDrawable(0x12FFFFFF));
+        trackList.setCacheColorHint(Color.TRANSPARENT);
+        trackList.setVerticalScrollBarEnabled(false);
+        trackList.setClipToPadding(false);
+        trackList.setPadding(0, 0, 0, dpi(16));
+        trackAdapter = new TrackAdapter();
+        trackList.setAdapter(trackAdapter);
+        trackList.setOnItemClickListener((parent, view, position, id) -> {
+            haptic(view);
+            if (position >= 0 && position < shownTracks.size()) {
+                selectTrack(shownTracks.get(position));
+            }
+        });
+
+        emptyView = text("No tracks match.", 13, MUTED, false);
+        emptyView.setGravity(Gravity.CENTER);
+        emptyView.setVisibility(View.GONE);
+
+        listWrap.addView(trackList, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        FrameLayout.LayoutParams emptyLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT);
+        emptyLp.gravity = Gravity.CENTER;
+        listWrap.addView(emptyView, emptyLp);
+        trackList.setEmptyView(emptyView);
+        return panel;
+    }
+
+    private LinearLayout volumeRow(String label, boolean master) {
+        LinearLayout row = row();
+        TextView name = text(label, 9.5f, MUTED, true);
+        name.setLetterSpacing(0.16f);
+        row.addView(name, new LinearLayout.LayoutParams(dpi(64),
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        SeekBar seek = new SeekBar(this);
+        seek.setMax(100);
+        seek.setSplitTrack(false);
+        seek.setPadding(dpi(4), 0, dpi(4), 0);
+        seek.setProgressTintList(ColorStateList.valueOf(ACCENT));
+        seek.setThumbTintList(ColorStateList.valueOf(ACCENT));
+        seek.setProgressBackgroundTintList(ColorStateList.valueOf(0xFF2B2F3A));
+        seek.setOnSeekBarChangeListener(seekListener(master));
+        LinearLayout.LayoutParams seekLp = new LinearLayout.LayoutParams(
+                0, dpi(38), 1f);
+        seekLp.setMargins(dpi(8), 0, dpi(8), 0);
+        row.addView(seek, seekLp);
+
+        TextView value = text("0%", 11.5f, ACCENT, true);
+        value.setGravity(Gravity.END);
+        row.addView(value, new LinearLayout.LayoutParams(dpi(40),
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        if (master) {
+            masterSeek = seek;
+            masterValue = value;
+        } else {
+            musicSeek = seek;
+            musicValue = value;
+        }
+        return row;
+    }
+
+    private FrameLayout iconButton(int kind, float sizeDp, boolean primary,
+                                   View.OnClickListener action) {
+        FrameLayout frame = new FrameLayout(this);
+        frame.setBackground(pressable(circle(primary ? ACCENT : SURFACE_HIGH)));
+        IconView icon = new IconView(this);
+        icon.set(kind, primary ? ACCENT_INK : TEXT);
+        int iconSize = dpi(sizeDp * 0.40f);
+        frame.addView(icon, new FrameLayout.LayoutParams(
+                iconSize, iconSize, Gravity.CENTER));
+        frame.setOnClickListener(v -> {
+            haptic(v);
+            action.onClick(v);
+        });
+        frame.setLayoutParams(new LinearLayout.LayoutParams(
+                dpi(sizeDp), dpi(sizeDp)));
+        return frame;
     }
 
     private SeekBar.OnSeekBarChangeListener seekListener(boolean master) {
         return new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
+            @Override public void onProgressChanged(SeekBar sb, int value,
+                                                    boolean fromUser) {
                 if (fromUser) {
-                    (master ? masterLabel : musicLabel).setText(
-                            (master ? "Master volume " : "Music volume ") + p + "%");
+                    (master ? masterValue : musicValue).setText(value + "%");
                 }
             }
             @Override public void onStartTrackingTouch(SeekBar sb) { }
             @Override public void onStopTrackingTouch(SeekBar sb) {
                 if (suppressSeek) return;
-                int value = sb.getProgress();
+                final int value = sb.getProgress();
+                (master ? masterValue : musicValue).setText(value + "%");
                 bg.execute(() -> {
-                    try {
-                        if (master) {
-                            sendRequest(new JSONObject().put("cmd", "config")
+                    if (master) {
+                        try {
+                            sendRequest(new JSONObject()
+                                    .put("cmd", "config")
                                     .put("sink_volume", value));
-                        } else {
-                            sendMusic("volume", null, value);
+                        } catch (JSONException ignored) {
+                            // value is always valid
                         }
-                    } catch (Exception e) {
-                        Log.w(TAG, "volume send failed", e);
+                    } else {
+                        JSONObject snap = sendMusic("volume", null, value);
+                        if (snap != null) ui.post(() -> applyMusic(snap));
                     }
-                    ui.post(() -> refreshAll());
                 });
             }
         };
     }
 
-    private void setStatus(String text) {
-        statusView.setText(text);
+    private void styleStatePill(String mode) {
+        int background;
+        int foreground;
+        if ("PLAYING".equals(mode)) {
+            background = 0x1FE8B04B;
+            foreground = ACCENT;
+        } else if ("PAUSED".equals(mode)) {
+            background = 0x1F8FB8FF;
+            foreground = PAUSED_BLUE;
+        } else {
+            background = 0x14FFFFFF;
+            foreground = MUTED;
+        }
+        statePill.setText(mode);
+        statePill.setTextColor(foreground);
+        statePill.setBackground(rounded(background, 8));
     }
 
-    private void toast(String text) {
-        Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
+    private void setShuffleUi(boolean on) {
+        shuffleOn = on;
+        if (shuffleIcon == null) return;
+        shuffleIcon.set(IconView.SHUFFLE, on ? ACCENT : MUTED);
+        shuffleButton.setBackground(pressable(
+                circle(on ? 0x2EE8B04B : SURFACE_HIGH)));
     }
 
-    // ------------------------------------------------------------- devices
-
-    private void requestBtPermissions() {
-        if (Build.VERSION.SDK_INT >= 31) {
-            List<String> wanted = new ArrayList<>();
-            if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
-                    != PackageManager.PERMISSION_GRANTED) {
-                wanted.add(Manifest.permission.BLUETOOTH_CONNECT);
-            }
-            if (checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)
-                    != PackageManager.PERMISSION_GRANTED) {
-                wanted.add(Manifest.permission.BLUETOOTH_SCAN);
-            }
-            if (!wanted.isEmpty()) {
-                requestPermissions(wanted.toArray(new String[0]), 1);
-            }
+    private void updatePlayIcon() {
+        if (playIcon != null) {
+            playIcon.set(playing ? IconView.PAUSE : IconView.PLAY, ACCENT_INK);
         }
     }
 
-    @Override
-    public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
-        super.onRequestPermissionsResult(code, perms, results);
-        refreshDevices();
+    private void setPowerUi(boolean off) {
+        powerOff = off;
+        if (powerButton == null) return;
+        powerButton.setText(off ? "POWER ON" : "POWER OFF");
+        powerButton.setTextColor(off ? ACCENT : MUTED);
+        powerButton.setBackground(pressable(off
+                ? strokeBox(0x1FE8B04B, ACCENT, 14)
+                : strokeBox(0x00000000, STROKE, 14)));
     }
 
-    private void refreshDevices() {
-        if (adapter == null) {
-            setStatus("Bluetooth is not available on this phone.");
+    private void updateProgress() {
+        if (progressView == null) return;
+        long elapsed = baseElapsedMs
+                + (playing ? SystemClock.elapsedRealtime() - baseAt : 0);
+        if (durationMs > 0 && elapsed > durationMs) elapsed = durationMs;
+        progressView.setFraction(durationMs > 0
+                ? (float) elapsed / durationMs : 0f);
+        elapsedText.setText(formatTime(elapsed));
+        durationText.setText(durationMs > 0 ? formatTime(durationMs) : "--:--");
+    }
+
+    private String formatTime(long ms) {
+        long total = Math.max(0, ms) / 1000;
+        long hours = total / 3600;
+        long minutes = (total % 3600) / 60;
+        long seconds = total % 60;
+        return hours > 0
+                ? String.format(Locale.ROOT, "%d:%02d:%02d",
+                        hours, minutes, seconds)
+                : String.format(Locale.ROOT, "%d:%02d", minutes, seconds);
+    }
+
+    private final Runnable ticker = new Runnable() {
+        @Override public void run() {
+            if (!connected) return;
+            updateProgress();
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastRefreshAt > 15000) {
+                lastRefreshAt = now;
+                refreshAll(true);
+            }
+            ui.postDelayed(this, 500);
+        }
+    };
+
+    // --------------------------------------------------------- state updates
+
+    private void applyState(JSONObject state) {
+        if (state == null || state.has("error")) return;
+        JSONObject config = state.optJSONObject("config");
+        if (config == null) return;
+        int sink = config.optInt("sink_volume", masterSeek.getProgress());
+        if (!masterSeek.isPressed()) {
+            suppressSeek = true;
+            masterSeek.setProgress(sink);
+            suppressSeek = false;
+            masterValue.setText(sink + "%");
+        }
+        setPowerUi("off".equals(config.optString("power", "on")));
+    }
+
+    private void applyMusic(JSONObject music) {
+        if (music == null) return;
+        if (music.has("error")) {
+            toast(music.optString("error"));
             return;
         }
-        if (Build.VERSION.SDK_INT >= 31
-                && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
-                        != PackageManager.PERMISSION_GRANTED) {
-            setStatus("Bluetooth permission needed. Press 23 on the numpad, "
-                    + "pair \"Piano\" in Android Bluetooth settings, then Connect.");
-            return;
+
+        JSONArray tracks = music.optJSONArray("tracks");
+        if (tracks != null) {
+            rebuildTracks(tracks);
+        } else if (music.has("track_count")) {
+            totalTracks = music.optInt("track_count", totalTracks);
         }
-        devices.clear();
-        List<String> names = new ArrayList<>();
-        try {
-            for (BluetoothDevice d : adapter.getBondedDevices()) {
-                String name = d.getName() != null ? d.getName() : d.getAddress();
-                devices.add(d);
-                names.add(name);
+
+        currentIndex = music.optInt("current", -1);
+        if (currentIndex >= 0 && currentIndex < allTracks.size()) {
+            currentId = allTracks.get(currentIndex).id;
+        } else if (currentIndex < 0) {
+            currentId = null;
+        }
+
+        playing = music.optBoolean("playing", playing);
+        paused = music.optBoolean("paused", paused);
+
+        String name = music.isNull("name") ? "" : music.optString("name", "");
+        name = displayName(name);
+        boolean hasSong = !name.isEmpty();
+        songTitle.setText(hasSong ? name : "Nothing playing");
+        songTitle.setTextColor(hasSong ? TEXT : MUTED);
+
+        String folder = "";
+        if (currentIndex >= 0 && currentIndex < allTracks.size()) {
+            folder = allTracks.get(currentIndex).folder;
+        }
+        songFolder.setText(folder.isEmpty() ? "Top level" : folder);
+        songFolder.setVisibility(hasSong ? View.VISIBLE : View.GONE);
+
+        styleStatePill(playing ? "PLAYING" : paused ? "PAUSED" : "STOPPED");
+        updatePlayIcon();
+
+        if (currentIndex >= 0 && totalTracks > 0) {
+            counterView.setText(String.format(Locale.ROOT, "%02d",
+                    currentIndex + 1) + " / " + totalTracks);
+        } else {
+            counterView.setText(totalTracks
+                    + (totalTracks == 1 ? " TRACK" : " TRACKS"));
+        }
+
+        durationMs = Math.max(0,
+                (int) Math.round(music.optDouble("duration_s", 0) * 1000));
+        baseElapsedMs = Math.max(0,
+                (long) Math.round(music.optDouble("elapsed_s", 0) * 1000));
+        baseAt = SystemClock.elapsedRealtime();
+        updateProgress();
+
+        String upNext = music.isNull("up_next_name") ? ""
+                : displayName(music.optString("up_next_name", ""));
+        upNextView.setVisibility(upNext.isEmpty() ? View.GONE : View.VISIBLE);
+        upNextView.setText(upNext.isEmpty() ? "" : "UP NEXT  \u00b7  " + upNext);
+
+        int musicVolume = music.optInt("volume", musicSeek.getProgress());
+        if (!musicSeek.isPressed()) {
+            suppressSeek = true;
+            musicSeek.setProgress(musicVolume);
+            suppressSeek = false;
+            musicValue.setText(musicVolume + "%");
+        }
+
+        setShuffleUi(music.optBoolean("shuffle", shuffleOn));
+
+        JSONArray playlistArray = music.optJSONArray("playlists");
+        if (playlistArray != null) {
+            List<Playlist> parsed = new ArrayList<>();
+            StringBuilder signature = new StringBuilder();
+            for (int i = 0; i < playlistArray.length(); i++) {
+                JSONObject item = playlistArray.optJSONObject(i);
+                if (item == null) continue;
+                String folderName = item.optString("name", "");
+                int count = item.optInt("count", 0);
+                parsed.add(new Playlist(folderName, count));
+                signature.append(folderName).append(':')
+                        .append(count).append(';');
             }
-        } catch (SecurityException e) {
-            Log.w(TAG, "bonded devices denied", e);
+            if (!signature.toString().equals(playlistsSignature)) {
+                playlistsSignature = signature.toString();
+                playlists.clear();
+                playlists.addAll(parsed);
+                rebuildChips();
+            }
         }
-        ArrayAdapter<String> ad = new ArrayAdapter<>(this,
-                android.R.layout.simple_spinner_dropdown_item, names);
-        deviceSpinner.setAdapter(ad);
-        int pianoIdx = -1;
-        for (int i = 0; i < devices.size(); i++) {
-            String n = devices.get(i).getName();
-            if (n != null && n.toLowerCase().contains("piano")) { pianoIdx = i; break; }
+
+        boolean hasPlaylistValue = music.has("playlist")
+                && !music.isNull("playlist");
+        String nextPlaylist = hasPlaylistValue
+                ? music.optString("playlist") : null;
+        if (!Objects.equals(nextPlaylist, playlist)) {
+            playlist = nextPlaylist;
+            rebuildChips();
         }
-        if (pianoIdx >= 0) deviceSpinner.setSelection(pianoIdx);
+        rebuildShown();
+    }
+
+    private void rebuildTracks(JSONArray tracks) {
+        allTracks.clear();
+        for (int i = 0; i < tracks.length(); i++) {
+            JSONObject item = tracks.optJSONObject(i);
+            if (item == null) continue;
+            allTracks.add(new Track(item.optInt("id", i + 1),
+                    displayName(item.optString("name", "?")),
+                    item.optString("folder", "")));
+        }
+        totalTracks = allTracks.size();
+    }
+
+    /** Track names arrive with their file extension; the UI shows titles. */
+    private String displayName(String raw) {
+        if (raw == null) return "";
+        String name = raw.trim();
+        int dot = name.lastIndexOf('.');
+        if (dot > 0) {
+            String ext = name.substring(dot + 1).toLowerCase(Locale.ROOT);
+            if (ext.equals("mp3") || ext.equals("flac") || ext.equals("m4a")
+                    || ext.equals("wav") || ext.equals("ogg")
+                    || ext.equals("opus") || ext.equals("aac")) {
+                name = name.substring(0, dot).trim();
+            }
+        }
+        return name;
+    }
+
+    private void rebuildShown() {
+        if (trackAdapter == null) return;
+        shownTracks.clear();
+        String query = searchQuery.trim().toLowerCase(Locale.ROOT);
+        for (Track track : allTracks) {
+            if (!query.isEmpty()) {
+                if (!track.name.toLowerCase(Locale.ROOT).contains(query)
+                        && !track.folder.toLowerCase(Locale.ROOT).contains(query)) {
+                    continue;
+                }
+            } else if (playlist != null && !playlist.equals(track.folder)) {
+                continue;
+            }
+            shownTracks.add(track);
+        }
+        trackAdapter.notifyDataSetChanged();
+        if (libraryCount != null) {
+            int total = allTracks.size();
+            libraryCount.setText(shownTracks.size() == total
+                    ? total + (total == 1 ? " track" : " tracks")
+                    : shownTracks.size() + " of " + total);
+        }
+    }
+
+    private void scrollLibraryTop() {
+        if (trackList == null) return;
+        trackList.post(() -> trackList.setSelection(0));
+    }
+
+    private void rebuildChips() {
+        if (chipRow == null) return;
+        chipRow.removeAllViews();
+        addChip("All tracks", null, totalTracks, playlist == null);
+        for (Playlist folder : playlists) {
+            String label = folder.name.isEmpty() ? "Top level" : folder.name;
+            addChip(label, folder.name, folder.count,
+                    Objects.equals(playlist, folder.name));
+        }
+    }
+
+    private void addChip(String label, String playlistName, int count,
+                         boolean selected) {
+        TextView chip = text(label + "  " + count, 11.5f,
+                selected ? ACCENT_INK : 0xFFAFB4C2, true);
+        chip.setLetterSpacing(0.02f);
+        chip.setPadding(dpi(13), dpi(8), dpi(13), dpi(8));
+        chip.setBackground(pressable(
+                rounded(selected ? ACCENT : SURFACE_HIGH, 18)));
+        chip.setOnClickListener(v -> {
+            haptic(v);
+            if (!Objects.equals(playlist, playlistName)) {
+                selectPlaylist(playlistName);
+            }
+        });
+        add(chipRow, chip, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 0, 8, 0);
+    }
+
+    private void selectPlaylist(String playlistName) {
+        playlist = playlistName;
+        rebuildChips();
+        rebuildShown();
+        scrollLibraryTop();
+        String value = playlistName == null ? "__all__"
+                : playlistName.isEmpty() ? "__top__" : playlistName;
+        bg.execute(() -> {
+            JSONObject snap = sendMusic("playlist", null, value);
+            if (snap != null) ui.post(() -> applyMusic(snap));
+        });
+    }
+
+    private void selectTrack(Track track) {
+        currentId = track.id;
+        trackAdapter.notifyDataSetChanged();
+        bg.execute(() -> {
+            JSONObject snap = sendMusic("select", track.id, null);
+            if (snap != null) ui.post(() -> applyMusic(snap));
+        });
+    }
+
+    // ---------------------------------------------------------------- chrome
+
+    private void updateChrome() {
+        if (statusDot == null) return;
+        int dot;
+        String label;
+        if (connected) {
+            dot = SUCCESS;
+            label = "CONNECTED";
+            if (selectedDevice != null) {
+                label += " \u00b7 " + deviceName(selectedDevice)
+                        .toUpperCase(Locale.ROOT);
+            }
+        } else if (connecting) {
+            dot = ACCENT;
+            label = "CONNECTING";
+        } else {
+            dot = 0xFF5A6070;
+            label = bluetoothLabel();
+        }
+        statusDot.setBackground(circle(dot));
+        statusText.setText(label);
+
+        connectPill.setText(connected ? "DISCONNECT"
+                : connecting ? "CONNECTING" : "CONNECT");
+        connectPill.setEnabled(!connecting);
+        GradientDrawable pill = new GradientDrawable();
+        pill.setCornerRadius(dpi(22));
         if (!connected) {
-            setStatus(devices.isEmpty()
-                    ? "No paired devices. Press 23, then pair \"Piano\" in Bluetooth settings."
-                    : "Ready. Select the Piano and press Connect.");
+            pill.setColor(ACCENT);
+            connectPill.setTextColor(ACCENT_INK);
+        } else {
+            pill.setColor(Color.TRANSPARENT);
+            pill.setStroke(dpi(1), STROKE);
+            connectPill.setTextColor(TEXT);
+        }
+        connectPill.setBackground(pressable(pill));
+    }
+
+    private String bluetoothLabel() {
+        if (adapter == null) return "BLUETOOTH UNAVAILABLE";
+        if (!isBluetoothEnabled()) return "BLUETOOTH OFF";
+        if (selectedDevice == null) return "PAIR PIANO IN SETTINGS";
+        return "READY \u00b7 " + deviceName(selectedDevice)
+                .toUpperCase(Locale.ROOT);
+    }
+
+    private void showConnected(boolean show) {
+        if (controlPanel != null) {
+            controlPanel.setVisibility(show ? View.VISIBLE : View.GONE);
+        }
+        if (connectScroll != null) {
+            connectScroll.setVisibility(show ? View.GONE : View.VISIBLE);
+        }
+        ui.removeCallbacks(ticker);
+        if (show) ui.post(ticker);
+        updateChrome();
+    }
+
+    private void maybeAutoConnect() {
+        if (connected || connecting || autoConnectAttempted) return;
+        if (!isBluetoothEnabled() || selectedDevice == null) return;
+        if (!deviceName(selectedDevice).toLowerCase(Locale.ROOT)
+                .contains("piano")) {
+            return;
+        }
+        autoConnectAttempted = true;
+        toggleConnection();
+    }
+
+    private boolean isBluetoothEnabled() {
+        try {
+            return adapter != null && adapter.isEnabled();
+        } catch (SecurityException e) {
+            return false;
         }
     }
 
-    // ------------------------------------------------------------- connect
+    // ------------------------------------------------------------ connection
 
     private void toggleConnection() {
+        if (connecting) return;
         if (connected) {
             bg.execute(this::disconnect);
             return;
         }
-        int idx = deviceSpinner.getSelectedItemPosition();
-        if (idx < 0 || idx >= devices.size()) {
-            toast("No device selected — press Devices first");
-            refreshDevices();
+        if (adapter == null) {
+            toast("Bluetooth is not available on this phone.");
             return;
         }
-        selectedDevice = devices.get(idx);
-        connectButton.setEnabled(false);
-        setStatus("Connecting to " + selectedDevice.getName() + "…");
+        if (!hasBtPermission()) {
+            requestBtPermissions();
+            return;
+        }
+        if (!isBluetoothEnabled()) {
+            try {
+                startActivity(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE));
+            } catch (Exception e) {
+                toast("Turn on Bluetooth in Android settings.");
+                openBluetoothSettings();
+            }
+            return;
+        }
+        if (selectedDevice == null) {
+            refreshDevices();
+            if (selectedDevice == null) {
+                toast("Pair \u201cPiano\u201d in Android Bluetooth settings first.");
+                openBluetoothSettings();
+                return;
+            }
+        }
+
+        final BluetoothDevice device = selectedDevice;
+        connecting = true;
+        updateChrome();
         bg.execute(() -> {
             boolean ok = false;
             try {
-                ok = connectSocket(selectedDevice);
+                ok = connectSocket(device);
             } catch (Exception e) {
                 Log.w(TAG, "connect failed", e);
             }
             final boolean success = ok;
             ui.post(() -> {
-                connectButton.setEnabled(true);
-                connectButton.setText(success ? "Disconnect" : "Connect");
+                connecting = false;
                 if (success) {
-                    setStatus("Connected to " + selectedDevice.getName());
-                    toast("Connected to piano");
+                    connected = true;
+                    showConnected(true);
                     refreshAll(false);
                 } else {
-                    setStatus("Connection failed. Is the Pi's Bluetooth on "
-                            + "(press 23 on the numpad) and paired?");
+                    closeLink();
+                    connected = false;
+                    showConnected(false);
+                    toast("Connection failed. Is the piano's Bluetooth "
+                            + "on (pad key 23)?");
                 }
             });
         });
@@ -367,96 +1308,111 @@ public class MainActivity extends Activity {
 
     private boolean connectSocket(BluetoothDevice device) throws Exception {
         adapter.cancelDiscovery();
-        BluetoothSocket s = null;
+        BluetoothSocket bluetoothSocket;
         try {
-            s = device.createRfcommSocketToServiceRecord(SPP_UUID);
-        } catch (Exception e) {
-            Log.w(TAG, "SPP UUID socket failed, trying direct channel", e);
+            bluetoothSocket = device.createRfcommSocketToServiceRecord(SPP_UUID);
+        } catch (Exception first) {
+            Log.w(TAG, "SPP UUID socket failed, trying direct channel", first);
+            Method method = device.getClass()
+                    .getMethod("createRfcommSocket", int.class);
+            bluetoothSocket = (BluetoothSocket) method.invoke(device,
+                    RFCOMM_CHANNEL);
         }
-        if (s == null) {
-            Method m = device.getClass().getMethod("createRfcommSocket", int.class);
-            s = (BluetoothSocket) m.invoke(device, RFCOMM_CHANNEL);
+        bluetoothSocket.connect();
+        synchronized (this) {
+            socket = bluetoothSocket;
+            in = new BufferedReader(new InputStreamReader(
+                    bluetoothSocket.getInputStream(), StandardCharsets.UTF_8));
+            out = new BufferedWriter(new OutputStreamWriter(
+                    bluetoothSocket.getOutputStream(), StandardCharsets.UTF_8));
         }
-        s.connect();
-        socket = s;
-        in = new BufferedReader(new InputStreamReader(
-                s.getInputStream(), StandardCharsets.UTF_8));
-        out = new BufferedWriter(new OutputStreamWriter(
-                s.getOutputStream(), StandardCharsets.UTF_8));
+        JSONObject ping = sendRequest(req("cmd", "ping"));
+        if (ping == null || !ping.optBoolean("ok")) {
+            closeLink();
+            return false;
+        }
         connected = true;
-        JSONObject ping = sendRequest(new JSONObject().put("cmd", "ping"));
-        return ping != null && ping.optBoolean("ok");
+        return true;
     }
 
     private void disconnect() {
         connected = false;
-        refreshBusy.set(false);
-        try { if (in != null) in.close(); } catch (Exception ignored) { }
-        try { if (out != null) out.close(); } catch (Exception ignored) { }
-        try { if (socket != null) socket.close(); } catch (Exception ignored) { }
-        in = null;
-        out = null;
-        socket = null;
+        closeLink();
         ui.post(() -> {
-            connectButton.setText("Connect");
-            setStatus("Disconnected.");
+            showConnected(false);
+            toast("Disconnected.");
         });
+    }
+
+    private void closeLink() {
+        connected = false;
+        refreshBusy.set(false);
+        synchronized (this) {
+            try { if (in != null) in.close(); } catch (Exception ignored) { }
+            try { if (out != null) out.close(); } catch (Exception ignored) { }
+            try {
+                if (socket != null) socket.close();
+            } catch (Exception ignored) { }
+            in = null;
+            out = null;
+            socket = null;
+        }
     }
 
     // -------------------------------------------------------------- protocol
 
-    private JSONObject req(String... kv) {
-        JSONObject o = new JSONObject();
+    private JSONObject req(String... pairs) {
+        JSONObject object = new JSONObject();
         try {
-            for (int i = 0; i + 1 < kv.length; i += 2) o.put(kv[i], kv[i + 1]);
-        } catch (Exception e) {
-            Log.w(TAG, "request build failed", e);
+            for (int i = 0; i + 1 < pairs.length; i += 2) {
+                object.put(pairs[i], pairs[i + 1]);
+            }
+        } catch (JSONException ignored) {
+            // keys are literals
         }
-        return o;
+        return object;
     }
 
-    private synchronized JSONObject sendRequest(JSONObject req) {
+    private synchronized JSONObject sendRequest(JSONObject request) {
         if (out == null || in == null) return null;
         try {
-            out.write(req.toString());
+            out.write(request.toString());
             out.write("\n");
             out.flush();
             String line = in.readLine();
             if (line == null) throw new IOException("connection closed");
             return new JSONObject(line);
         } catch (Exception e) {
-            Log.w(TAG, "request failed: " + req, e);
+            Log.w(TAG, "request failed: " + request, e);
+            connected = false;
+            closeLink();
             ui.post(() -> {
-                if (connected) {
-                    setStatus("Connection lost.");
-                    disconnect();
-                }
+                showConnected(false);
+                if (!connecting) toast("Connection lost.");
             });
             return null;
         }
     }
 
-    private JSONObject sendMusic(String action, Integer id, Integer value) {
+    private JSONObject sendMusic(String action, Integer id, Object value) {
         try {
-            JSONObject req = new JSONObject()
-                    .put("cmd", "music").put("action", action);
-            if (id != null) req.put("id", id.intValue());
-            if (value != null) req.put("value", value.intValue());
-            return sendRequest(req);
-        } catch (Exception e) {
+            JSONObject request = new JSONObject()
+                    .put("cmd", "music")
+                    .put("action", action);
+            if (id != null) request.put("id", id.intValue());
+            if (value != null) request.put("value", value);
+            return sendRequest(request);
+        } catch (JSONException e) {
             return null;
         }
     }
 
     private void musicAction(String action) {
+        if (!connected) return;
         bg.execute(() -> {
-            sendMusic(action, null, null);
-            ui.post(this::refreshAll);
+            JSONObject snap = sendMusic(action, null, null);
+            if (snap != null) ui.post(() -> applyMusic(snap));
         });
-    }
-
-    private void refreshAll() {
-        refreshAll(true);
     }
 
     private void refreshAll(boolean light) {
@@ -464,15 +1420,20 @@ public class MainActivity extends Activity {
         bg.execute(() -> {
             try {
                 JSONObject state = sendRequest(req("cmd", "state"));
-                JSONObject musicReq = req("cmd", "music_state");
+                JSONObject musicRequest = req("cmd", "music_state");
                 if (light) {
-                    try { musicReq.put("light", true); } catch (Exception ignored) { }
+                    try {
+                        musicRequest.put("light", true);
+                    } catch (JSONException ignored) {
+                        // key is a literal
+                    }
                 }
-                JSONObject music = sendRequest(musicReq);
+                JSONObject music = sendRequest(musicRequest);
                 if (music != null) {
-                    final JSONObject s = state;
-                    final JSONObject m = music;
-                    ui.post(() -> applySnapshots(s, m));
+                    ui.post(() -> {
+                        applyState(state);
+                        applyMusic(music);
+                    });
                 }
             } finally {
                 refreshBusy.set(false);
@@ -480,65 +1441,441 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void applySnapshots(JSONObject state, JSONObject music) {
-        try {
-            String name = music.optString("name", "");
-            songView.setText(name.isEmpty() ? "No track selected." : name);
-            String mode = music.optBoolean("playing") ? "PLAYING"
-                    : (music.optBoolean("paused") ? "PAUSED" : "STOPPED");
-            int cur = music.optInt("current", -1);
-            JSONArray tracks = music.optJSONArray("tracks");
-            int total = tracks != null ? tracks.length()
-                    : music.optInt("track_count", 0);
-            String upNext = music.optString("up_next_name", "");
-            stateView.setText(mode + (cur >= 0 ? " · " + (cur + 1) + "/" + total : "")
-                    + (upNext.isEmpty() ? "" : " · up next: " + upNext)
-                    + " · shuffle " + (music.optBoolean("shuffle") ? "on" : "off")
-                    + " · repeat " + music.optString("repeat", "off"));
+    // --------------------------------------------------------------- devices
 
-            JSONObject cfg = state != null ? state.optJSONObject("config") : null;
-            int master = cfg != null ? cfg.optInt("sink_volume", 80) : 80;
-            int musicVol = music.optInt("volume", 100);
-            suppressSeek = true;
-            masterSeek.setProgress(master);
-            musicSeek.setProgress(musicVol);
-            suppressSeek = false;
-            masterLabel.setText("Master volume " + master + "%");
-            musicLabel.setText("Music volume " + musicVol + "%");
-            shuffleButton.setText(music.optBoolean("shuffle")
-                    ? "Shuffle: ON" : "Shuffle");
-            if (state != null) {
-                boolean off = "off".equals(cfg != null
-                        ? cfg.optString("power", "on") : "on");
-                powerButton.setText(off ? "Power on" : "Power off");
+    private void refreshDevices() {
+        devices.clear();
+        if (adapter != null && hasBtPermission()) {
+            String keep = selectedDevice != null
+                    ? selectedDevice.getAddress() : null;
+            try {
+                List<BluetoothDevice> bonded =
+                        new ArrayList<>(adapter.getBondedDevices());
+                bonded.sort((a, b) -> deviceName(a)
+                        .compareToIgnoreCase(deviceName(b)));
+                devices.addAll(bonded);
+            } catch (SecurityException e) {
+                Log.w(TAG, "bonded device list denied", e);
             }
-            updateTrackList(tracks);
-        } catch (Exception e) {
-            Log.w(TAG, "applySnapshots failed", e);
+            BluetoothDevice pick = null;
+            if (keep != null) {
+                for (BluetoothDevice device : devices) {
+                    if (device.getAddress().equals(keep)) {
+                        pick = device;
+                        break;
+                    }
+                }
+            }
+            if (pick == null) {
+                for (BluetoothDevice device : devices) {
+                    if (deviceName(device).toLowerCase(Locale.ROOT)
+                            .contains("piano")) {
+                        pick = device;
+                        break;
+                    }
+                }
+            }
+            if (pick == null && !devices.isEmpty()) pick = devices.get(0);
+            selectedDevice = pick;
+        } else {
+            selectedDevice = null;
+        }
+        renderDevices();
+        updateChrome();
+    }
+
+    private String deviceName(BluetoothDevice device) {
+        try {
+            String name = device.getName();
+            return name != null && !name.isEmpty()
+                    ? name : device.getAddress();
+        } catch (SecurityException e) {
+            return device.getAddress();
         }
     }
 
-    private void updateTrackList(JSONArray tracks) {
-        if (tracks == null) return;
-        StringBuilder sig = new StringBuilder();
-        List<String> labels = new ArrayList<>();
-        List<Integer> ids = new ArrayList<>();
-        for (int i = 0; i < tracks.length(); i++) {
-            JSONObject t = tracks.optJSONObject(i);
-            if (t == null) continue;
-            int id = t.optInt("id", i + 1);
-            sig.append(id).append(',');
-            ids.add(id);
-            String folder = t.optString("folder", "");
-            labels.add((folder.isEmpty() ? "" : folder + " / ")
-                    + t.optString("name", "?"));
+    private boolean hasBtPermission() {
+        return Build.VERSION.SDK_INT < 31
+                || checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                        == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void requestBtPermissions() {
+        if (Build.VERSION.SDK_INT < 31) return;
+        List<String> wanted = new ArrayList<>();
+        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                != PackageManager.PERMISSION_GRANTED) {
+            wanted.add(Manifest.permission.BLUETOOTH_CONNECT);
         }
-        if (sig.toString().equals(listSignature)) return;
-        listSignature = sig.toString();
-        trackIds.clear();
-        trackIds.addAll(ids);
-        ArrayAdapter<String> ad = new ArrayAdapter<>(this,
-                android.R.layout.simple_list_item_1, labels);
-        trackList.setAdapter(ad);
+        if (checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)
+                != PackageManager.PERMISSION_GRANTED) {
+            wanted.add(Manifest.permission.BLUETOOTH_SCAN);
+        }
+        if (!wanted.isEmpty()) {
+            requestPermissions(wanted.toArray(new String[0]), 1);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] permissions,
+                                           int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        refreshDevices();
+    }
+
+    private void openBluetoothSettings() {
+        try {
+            startActivity(new Intent(
+                    android.provider.Settings.ACTION_BLUETOOTH_SETTINGS));
+        } catch (Exception e) {
+            startActivity(new Intent(android.provider.Settings.ACTION_SETTINGS));
+        }
+    }
+
+    // --------------------------------------------------------------- dialogs
+
+    private void onPowerClick() {
+        if (!connected) return;
+        final boolean turnOff = !powerOff;
+        confirm(turnOff ? "Power off" : "Power on",
+                turnOff
+                        ? "The piano goes silent and music pauses. Turning it "
+                          + "back on resumes playback."
+                        : "The piano service starts again.",
+                turnOff ? "POWER OFF" : "POWER ON",
+                () -> bg.execute(() -> {
+                    JSONObject reply = sendRequest(req("cmd", "power",
+                            "action", turnOff ? "off" : "on"));
+                    if (reply != null && reply.has("power")) {
+                        ui.post(() -> {
+                            setPowerUi("off".equals(reply.optString("power")));
+                            toast(turnOff ? "Piano off" : "Piano on");
+                        });
+                    }
+                }));
+    }
+
+    private void onRestartClick() {
+        if (!connected) return;
+        confirm("Restart piano",
+                "The piano service restarts. Sound stops for a few seconds.",
+                "RESTART",
+                () -> bg.execute(() -> {
+                    JSONObject reply = sendRequest(req("cmd", "service",
+                            "action", "restart"));
+                    ui.post(() -> toast(reply != null && reply.optBoolean("ok")
+                            ? "Piano restarting\u2026" : "Restart failed."));
+                }));
+    }
+
+    private void confirm(String title, String message, String actionLabel,
+                         Runnable action) {
+        LinearLayout box = column();
+        box.setBackground(rounded(0xFF1A1D26, 20));
+        box.setPadding(dpi(22), dpi(20), dpi(22), dpi(14));
+        box.addView(text(title, 17, TEXT, true));
+
+        TextView messageView = text(message, 13, MUTED, false);
+        messageView.setLineSpacing(dpi(3), 1f);
+        add(box, messageView, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 8, 0, 0);
+
+        LinearLayout buttons = row();
+        buttons.setGravity(Gravity.END);
+        add(box, buttons, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 18, 0, 0);
+
+        TextView cancel = pillButton("CANCEL", false);
+        TextView confirmButton = pillButton(actionLabel, true);
+        buttons.addView(cancel);
+        add(buttons, confirmButton, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 10, 0, 0, 0);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setView(box).create();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(
+                    new ColorDrawable(Color.TRANSPARENT));
+        }
+        cancel.setOnClickListener(v -> dialog.dismiss());
+        confirmButton.setOnClickListener(v -> {
+            dialog.dismiss();
+            action.run();
+        });
+        dialog.show();
+    }
+
+    private TextView pillButton(String label, boolean filled) {
+        TextView button = text(label, 11, filled ? ACCENT_INK : MUTED, true);
+        button.setLetterSpacing(0.14f);
+        button.setGravity(Gravity.CENTER);
+        button.setPadding(dpi(16), dpi(10), dpi(16), dpi(10));
+        button.setBackground(pressable(filled
+                ? rounded(ACCENT, 22)
+                : strokeBox(0x00000000, STROKE, 22)));
+        return button;
+    }
+
+    // --------------------------------------------------------------- listing
+
+    private static final class Track {
+        final int id;
+        final String name;
+        final String folder;
+
+        Track(int id, String name, String folder) {
+            this.id = id;
+            this.name = name;
+            this.folder = folder;
+        }
+    }
+
+    private static final class Playlist {
+        final String name;
+        final int count;
+
+        Playlist(String name, int count) {
+            this.name = name;
+            this.count = count;
+        }
+    }
+
+    private final class TrackAdapter extends BaseAdapter {
+        private final class Holder {
+            TextView number;
+            TextView title;
+            TextView folder;
+        }
+
+        @Override public int getCount() {
+            return shownTracks.size();
+        }
+
+        @Override public Object getItem(int position) {
+            return shownTracks.get(position);
+        }
+
+        @Override public long getItemId(int position) {
+            return shownTracks.get(position).id;
+        }
+
+        @Override public View getView(int position, View convertView, ViewGroup parent) {
+            Holder holder;
+            if (convertView == null) {
+                LinearLayout item = row();
+                item.setPadding(dpi(6), dpi(12), dpi(10), dpi(12));
+
+                holder = new Holder();
+                holder.number = text("", 10.5f, MUTED, true);
+                holder.number.setGravity(Gravity.CENTER);
+                holder.number.setLetterSpacing(0.04f);
+                item.addView(holder.number, new LinearLayout.LayoutParams(
+                        dpi(34), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                LinearLayout titles = column();
+                titles.setLayoutParams(new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                holder.title = text("", 14, TEXT, true);
+                holder.title.setMaxLines(1);
+                holder.title.setEllipsize(TextUtils.TruncateAt.END);
+                titles.addView(holder.title);
+                holder.folder = text("", 10, MUTED, false);
+                holder.folder.setMaxLines(1);
+                holder.folder.setEllipsize(TextUtils.TruncateAt.END);
+                LinearLayout.LayoutParams folderLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                folderLp.setMargins(0, dpi(3), 0, 0);
+                titles.addView(holder.folder, folderLp);
+                item.addView(titles);
+
+                item.setTag(holder);
+                convertView = item;
+            } else {
+                holder = (Holder) convertView.getTag();
+            }
+
+            Track track = shownTracks.get(position);
+            boolean current = currentId != null && currentId == track.id;
+            holder.number.setText(String.format(Locale.ROOT, "%02d", position + 1));
+            holder.number.setTextColor(current ? ACCENT : 0xFF5D6272);
+            holder.title.setText(track.name);
+            holder.title.setTextColor(current ? ACCENT : 0xFFE7E5DE);
+            holder.folder.setText(track.folder.isEmpty() ? "Top level" : track.folder);
+            return convertView;
+        }
+    }
+
+    // ---------------------------------------------------------------- icons
+
+    /** Minimal canvas-drawn icon set, tuned for the dark gold surface. */
+    private static final class IconView extends View {
+        static final int PLAY = 0;
+        static final int PAUSE = 1;
+        static final int PREV = 2;
+        static final int NEXT = 3;
+        static final int RESTART = 4;
+        static final int SHUFFLE = 5;
+        static final int REFRESH = 6;
+
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private int kind = PLAY;
+        private int tint = 0xFFFFFFFF;
+
+        IconView(Context context) {
+            super(context);
+            paint.setStyle(Paint.Style.FILL_AND_STROKE);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+        }
+
+        void set(int kind, int tint) {
+            this.kind = kind;
+            this.tint = tint;
+            invalidate();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            int w = getWidth();
+            int h = getHeight();
+            float size = Math.min(w, h);
+            float cx = w / 2f;
+            float cy = h / 2f;
+            paint.setColor(tint);
+
+            switch (kind) {
+                case PLAY: {
+                    float side = size * 0.52f;
+                    path.reset();
+                    path.moveTo(cx - side * 0.34f, cy - side);
+                    path.lineTo(cx + side * 0.86f, cy);
+                    path.lineTo(cx - side * 0.34f, cy + side);
+                    path.close();
+                    canvas.drawPath(path, paint);
+                    break;
+                }
+                case PAUSE: {
+                    float barW = size * 0.17f;
+                    float barH = size * 0.62f;
+                    float gap = size * 0.14f;
+                    RectF left = new RectF(cx - gap - barW, cy - barH / 2,
+                            cx - gap, cy + barH / 2);
+                    RectF right = new RectF(cx + gap, cy - barH / 2,
+                            cx + gap + barW, cy + barH / 2);
+                    float radius = barW * 0.28f;
+                    canvas.drawRoundRect(left, radius, radius, paint);
+                    canvas.drawRoundRect(right, radius, radius, paint);
+                    break;
+                }
+                case PREV:
+                case NEXT: {
+                    boolean forward = kind == NEXT;
+                    float scale = forward ? 1f : -1f;
+                    float side = size * 0.26f;
+                    path.reset();
+                    path.moveTo(cx - scale * side * 0.9f, cy - side);
+                    path.lineTo(cx + scale * side * 0.9f, cy);
+                    path.lineTo(cx - scale * side * 0.9f, cy + side);
+                    path.close();
+                    canvas.drawPath(path, paint);
+
+                    paint.setStyle(Paint.Style.FILL);
+                    float barW = size * 0.09f;
+                    float barH = side * 2f;
+                    RectF bar = new RectF(cx + scale * side * 1.05f - barW / 2,
+                            cy - barH / 2,
+                            cx + scale * side * 1.05f + barW / 2,
+                            cy + barH / 2);
+                    canvas.drawRoundRect(bar, barW / 2, barW / 2, paint);
+                    paint.setStyle(Paint.Style.FILL_AND_STROKE);
+                    break;
+                }
+                case RESTART:
+                case REFRESH: {
+                    float radius = size * 0.30f;
+                    float stroke = size * 0.10f;
+                    paint.setStyle(Paint.Style.STROKE);
+                    paint.setStrokeWidth(stroke);
+                    paint.setStrokeCap(Paint.Cap.ROUND);
+                    RectF arc = new RectF(cx - radius, cy - radius,
+                            cx + radius, cy + radius);
+                    float start = kind == RESTART ? 40f : 55f;
+                    canvas.drawArc(arc, start, 285f, false, paint);
+                    paint.setStyle(Paint.Style.FILL);
+                    double tipX = cx + radius * Math.cos(Math.toRadians(start - 15));
+                    double tipY = cy + radius * Math.sin(Math.toRadians(start - 15));
+                    float arrow = size * 0.11f;
+                    path.reset();
+                    path.moveTo((float) tipX + arrow, (float) tipY - arrow);
+                    path.lineTo((float) tipX + arrow * 0.15f, (float) tipY + arrow * 0.9f);
+                    path.lineTo((float) tipX - arrow, (float) tipY - arrow * 0.1f);
+                    path.close();
+                    canvas.drawPath(path, paint);
+                    paint.setStyle(Paint.Style.FILL_AND_STROKE);
+                    break;
+                }
+                case SHUFFLE: {
+                    float s = size * 0.32f;
+                    float stroke = size * 0.085f;
+                    paint.setStyle(Paint.Style.STROKE);
+                    paint.setStrokeWidth(stroke);
+                    canvas.drawLine(cx - s, cy + s * 0.62f, cx + s * 0.62f, cy - s * 0.62f, paint);
+                    canvas.drawLine(cx - s, cy - s * 0.62f, cx + s * 0.62f, cy + s * 0.62f, paint);
+                    paint.setStyle(Paint.Style.FILL);
+                    float arrow = size * 0.13f;
+                    path.reset();
+                    path.moveTo(cx + s * 0.95f, cy - s * 0.62f - arrow * 0.55f);
+                    path.lineTo(cx + s * 0.95f, cy - s * 0.62f + arrow * 0.55f);
+                    path.lineTo(cx + s * 0.95f - arrow, cy - s * 0.62f);
+                    path.close();
+                    canvas.drawPath(path, paint);
+                    path.reset();
+                    path.moveTo(cx + s * 0.95f, cy + s * 0.62f - arrow * 0.55f);
+                    path.lineTo(cx + s * 0.95f, cy + s * 0.62f + arrow * 0.55f);
+                    path.lineTo(cx + s * 0.95f - arrow, cy + s * 0.62f);
+                    path.close();
+                    canvas.drawPath(path, paint);
+                    paint.setStyle(Paint.Style.FILL_AND_STROKE);
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+    }
+
+    /** Thin gold progress track with a leading knob. */
+    private static final class ProgressView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private float fraction = 0f;
+
+        ProgressView(Context context) {
+            super(context);
+        }
+
+        void setFraction(float value) {
+            float clamped = Math.max(0f, Math.min(1f, value));
+            if (Math.abs(clamped - fraction) < 0.0005f) return;
+            fraction = clamped;
+            invalidate();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            int w = getWidth();
+            float h = getHeight();
+            float mid = h / 2f;
+            float inset = h * 0.5f;
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(0xFF2B2F3A);
+            canvas.drawRoundRect(new RectF(0, 0, w, h), mid, mid, paint);
+
+            float end = inset + (w - inset * 2) * fraction;
+            paint.setColor(ACCENT);
+            canvas.drawRoundRect(new RectF(0, 0, Math.max(end, h * 0.35f), h),
+                    mid, mid, paint);
+
+            canvas.drawCircle(end, mid, h * 0.9f, paint);
+        }
     }
 }
