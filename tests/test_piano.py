@@ -469,6 +469,16 @@ class A49DisplayTests(unittest.TestCase):
         frame = a49_display.render_overlay(*ov(False, True))
         self.assertTrue(any(frame))
 
+    def test_bluetooth_overlay_messages(self):
+        ov = a49_display.bluetooth_overlay
+        self.assertIsNone(ov(None, True))
+        self.assertIsNone(ov(True, True))
+        self.assertIsNone(ov(False, None))
+        self.assertEqual(ov(False, True), ("BLUETOOTH", "ENABLED"))
+        self.assertEqual(ov(True, False), ("BLUETOOTH", "DISABLED"))
+        frame = a49_display.render_overlay(*ov(False, True))
+        self.assertTrue(any(frame))
+
 
 class VolumeModeTests(unittest.TestCase):
     @classmethod

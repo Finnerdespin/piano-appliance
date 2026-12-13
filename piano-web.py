@@ -78,6 +78,8 @@ WIFI_HELPER_PATH = os.environ.get("PIANO_WIFI_HELPER",
                                   "/usr/local/bin/piano-wifi-hotspot")
 WIFI_HOTSPOT_ID = "PianoHotspot"
 WIFI_HOTSPOT_ADDR = "10.42.0.1"
+PAD_BT_FLAG_PATH = os.path.expanduser(
+    "~/.config/piano-pad/bt-enabled")
 
 
 def _spawn_detached(path):
@@ -109,6 +111,11 @@ def _wifi_hotspot_active():
     rc, out, _ = run(["nmcli", "-t", "-f", "NAME", "connection", "show",
                       "--active"], timeout=3)
     return rc == 0 and WIFI_HOTSPOT_ID in (out or "").splitlines()
+
+
+def _bluetooth_enabled():
+    """Pad key 23 enables phone Bluetooth by creating this flag file."""
+    return os.path.exists(PAD_BT_FLAG_PATH)
 
 
 def api_wifi():
@@ -262,6 +269,7 @@ def status():
         "config": cfg,
         "soundfont_name": os.path.basename(cfg.get("soundfont", "")) or "?",
         "wifi_hotspot": _wifi_hotspot_active(),
+        "bluetooth": _bluetooth_enabled(),
         "log": log,
     }
 

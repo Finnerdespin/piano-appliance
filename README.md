@@ -292,9 +292,10 @@ Position 23 (`NumLock`) toggles **Bluetooth** for the phone app
 `Piano` and listens on SPP channel 22; the Android app then connects
 (pair "Piano" in Android Bluetooth settings first) and controls playback,
 volumes, power and services through the Pi-local API bridge
-(`piano-bt.service`). Press again to turn Bluetooth off. (The panel's
-*WiFi hotspot* button still toggles the internet-less hotspot on
-`10.42.0.1`.) Note
+(`piano-bt.service`). Press again to turn Bluetooth off. The A49 display
+briefly shows `BLUETOOTH / ENABLED` or `BLUETOOTH / DISABLED` when you
+press 23. (The panel's *WiFi hotspot* button still toggles the
+internet-less hotspot on `10.42.0.1`.) Note
 the Pi has one WiFi radio: starting the hotspot may drop a station
 connection (e.g. Hackernet) on the same interface.
 

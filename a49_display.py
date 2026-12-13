@@ -359,6 +359,13 @@ def hotspot_overlay(previous, current):
     return ("HOTSPOT", "ACTIVATED" if current else "DEACTIVATED")
 
 
+def bluetooth_overlay(previous, current):
+    """Overlay for a Bluetooth enable/disable, or None (incl. first sighting)."""
+    if previous is None or current is None or previous == current:
+        return None
+    return ("BLUETOOTH", "ENABLED" if current else "DISABLED")
+
+
 def fetch_json(path):
     url = PIANO_URL.rstrip("/") + path
     with urllib.request.urlopen(url, timeout=3) as resp:
@@ -433,6 +440,8 @@ def main(argv):
                 "locked": read_pad_locked(),
                 "volume_mode": cfg.get("volume_mode"),
                 "hotspot": state.get("wifi_hotspot") if state else None,
+                "bluetooth": (state.get("bluetooth") if state
+                              else (baseline or {}).get("bluetooth")),
             }
             if baseline is None:
                 baseline = current
@@ -446,6 +455,10 @@ def main(argv):
                                      current["hotspot"]) is not None:
                     new_overlay = hotspot_overlay(baseline["hotspot"],
                                                   current["hotspot"])
+                elif bluetooth_overlay(baseline["bluetooth"],
+                                       current["bluetooth"]) is not None:
+                    new_overlay = bluetooth_overlay(baseline["bluetooth"],
+                                                    current["bluetooth"])
                 elif current["volume_mode"] != baseline["volume_mode"] and \
                         current["volume_mode"]:
                     new_overlay = ("VOLUME", str(current["volume_mode"]).upper())
