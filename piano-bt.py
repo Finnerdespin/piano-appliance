@@ -230,12 +230,20 @@ else:
 
 
 def register_profile():
-    """Register the SPP profile; returns (bus, manager, profile_obj)."""
-    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
-    bus = dbus.SystemBus()
-    profile = _Profile(bus, PROFILE_PATH)
-    manager_obj = bus.get_object("org.bluez", "/org/bluez")
-    manager = dbus.Interface(manager_obj, "org.bluez.ProfileManager1")
+    """Register the SPP profile; returns (bus, manager, profile_obj).
+
+    The D-Bus service object is created once per process and reused —
+    creating a second handler for the same path raises, which broke
+    re-enabling Bluetooth after the first toggle-off.
+    """
+    global _DBUS_BUS, _PROFILE_OBJ, _MANAGER
+    if _DBUS_BUS is None:
+        dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+        _DBUS_BUS = dbus.SystemBus()
+        _PROFILE_OBJ = _Profile(_DBUS_BUS, PROFILE_PATH)
+        manager_obj = _DBUS_BUS.get_object("org.bluez", "/org/bluez")
+        _MANAGER = dbus.Interface(manager_obj, "org.bluez.ProfileManager1")
+    bus, manager, profile = _DBUS_BUS, _MANAGER, _PROFILE_OBJ
     try:
         manager.UnregisterProfile(PROFILE_PATH)
     except Exception:                                    # noqa: BLE001
