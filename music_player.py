@@ -49,7 +49,8 @@ class MusicPlayer:
         self._next_id = 1
         self._shuffle = False
         self._repeat = "off"          # "off" | "all" | "one"
-        self._history = []            # previous indices (shuffle "prev")
+        self._shuffle_order = []      # queue: track indices in play order
+        self._shuffle_pos = -1        # position of _index in _shuffle_order
         self._volume = 100            # music volume %, independent of piano
         self._playlist = None         # folder name, or None = all tracks
         self._started_at = None       # monotonic time the position was 0
@@ -99,7 +100,8 @@ class MusicPlayer:
             elif action == "delete":
                 self._delete_locked(track_id)
             elif action == "shuffle":
-                self._shuffle = bool(value) if value is not None else not self._shuffle
+                self._set_shuffle_locked(
+                    bool(value) if value is not None else not self._shuffle)
             elif action == "repeat":
                 self._set_repeat_locked(value)
             elif action == "volume":
@@ -111,6 +113,19 @@ class MusicPlayer:
             else:
                 raise ValueError("unsupported action")
             return self._snapshot_locked()
+
+    def _clear_shuffle_locked(self):
+        self._shuffle_order = []
+        self._shuffle_pos = -1
+
+    def _set_shuffle_locked(self, on):
+        # Turning shuffle on generates the full playback queue up front:
+        # every track in the active playlist exactly once, in random
+        # order (see _build_shuffle_locked). Turning it off discards it.
+        self._shuffle = bool(on)
+        self._clear_shuffle_locked()
+        if self._shuffle:
+            self._build_shuffle_locked()
 
     def _set_repeat_locked(self, value):
         mode = str(value or "").strip().lower()
@@ -179,13 +194,13 @@ class MusicPlayer:
             raise ValueError(f"playlist digit must be 0-9: {value!r}")
         if digit == 0:
             self._playlist = None
-            self._history = []
+            self._clear_shuffle_locked()
             return
         folders = self._folders_locked()
         if digit > len(folders):
             raise ValueError(f"unknown playlist digit: {digit}")
         self._playlist = folders[digit - 1]["name"]
-        self._history = []
+        self._clear_shuffle_locked()
 
     def _play_indices_locked(self):
         if self._playlist is None:
@@ -204,13 +219,13 @@ class MusicPlayer:
             return
         if value is None or str(value) in ("__all__", "all"):
             self._playlist = None
-            self._history = []
+            self._clear_shuffle_locked()
             return
         name = "" if str(value) == "__top__" else str(value)
         if name not in {p["name"] for p in self._folders_locked()}:
             raise ValueError(f"unknown playlist: {value}")
         self._playlist = name
-        self._history = []
+        self._clear_shuffle_locked()
 
     def _duration_for(self, path):
         if path in self._duration_cache:
@@ -400,7 +415,15 @@ class MusicPlayer:
             cur = self._current_locked()
             return self._index, cur["name"]
         if self._shuffle:
-            return None, "a random track"
+            self._ensure_shuffle_locked()
+            if not self._shuffle_order:
+                return None, None
+            if self._shuffle_pos + 1 < len(self._shuffle_order):
+                nxt = self._shuffle_order[self._shuffle_pos + 1]
+                return nxt, self._tracks[nxt]["name"]
+            if self._repeat == "all":
+                return None, "a reshuffle"
+            return None, None
         if self._index in indices:
             pos = indices.index(self._index)
             if pos + 1 < len(indices):
@@ -420,21 +443,68 @@ class MusicPlayer:
         if self._repeat == "one" and self._current_locked() is not None:
             return self._index
         if self._shuffle:
-            return self._random_next_locked(indices)
+            return self._shuffle_next_locked()
         if self._index in indices:
             pos = indices.index(self._index)
             if pos + 1 < len(indices):
                 return indices[pos + 1]
         return indices[0] if self._repeat == "all" else None
 
-    def _random_next_locked(self, indices=None):
-        indices = indices if indices is not None else self._play_indices_locked()
-        if not indices:
+    def _build_shuffle_locked(self, current_first=True):
+        """Generate the shuffle queue: every track in the active
+        playlist exactly once, in random order. With current_first the
+        current track (if in the playlist) is moved to the front so
+        enabling shuffle never interrupts what is playing; everything
+        else then plays in the generated order."""
+        order = self._play_indices_locked()
+        random.shuffle(order)
+        self._shuffle_pos = -1
+        if current_first and self._index in order:
+            order.remove(self._index)
+            order.insert(0, self._index)
+            self._shuffle_pos = 0
+        self._shuffle_order = order
+
+    def _ensure_shuffle_locked(self):
+        """Rebuild the queue if the playable track set changed (scan,
+        delete, playlist switch), and sync the position to the current
+        track (manual selects land wherever they sit in the queue)."""
+        if not self._shuffle:
+            return
+        if sorted(self._shuffle_order) != sorted(self._play_indices_locked()):
+            self._build_shuffle_locked()
+            return
+        if self._index in self._shuffle_order:
+            self._shuffle_pos = self._shuffle_order.index(self._index)
+        else:
+            self._shuffle_pos = -1
+
+    def _shuffle_next_locked(self):
+        """Next index in the shuffle queue, or None when the queue is
+        exhausted. With repeat-all a fresh queue is generated for the
+        next pass, never starting with the track that just finished."""
+        self._ensure_shuffle_locked()
+        if not self._shuffle_order:
             return None
-        if len(indices) <= 1:
-            return indices[0]
-        choices = [i for i in indices if i != self._index]
-        return random.choice(choices)
+        if self._shuffle_pos + 1 < len(self._shuffle_order):
+            return self._shuffle_order[self._shuffle_pos + 1]
+        if self._repeat != "all":
+            return None
+        current = self._index
+        self._build_shuffle_locked(current_first=False)
+        if len(self._shuffle_order) > 1 and \
+                self._shuffle_order[0] == current:
+            self._shuffle_order[0], self._shuffle_order[1] = \
+                self._shuffle_order[1], self._shuffle_order[0]
+        return self._shuffle_order[0] if self._shuffle_order else None
+
+    def _shuffle_prev_locked(self):
+        """Previous index in the shuffle queue, or None at its start
+        (the caller then restarts the current track)."""
+        self._ensure_shuffle_locked()
+        if self._shuffle_pos > 0:
+            return self._shuffle_order[self._shuffle_pos - 1]
+        return None
 
     def _current_locked(self):
         if 0 <= self._index < len(self._tracks):
@@ -494,12 +564,18 @@ class MusicPlayer:
     def _start_current_locked(self, restart=False):
         cur = self._current_locked()
         if cur is None:
-            indices = self._play_indices_locked()
-            if indices:
-                self._index = indices[0]
-                cur = self._tracks[self._index]
-            else:
-                raise RuntimeError("no tracks available")
+            if self._shuffle:
+                self._ensure_shuffle_locked()
+                if self._shuffle_order:
+                    self._index = self._shuffle_order[0]
+                    cur = self._tracks[self._index]
+            if cur is None:
+                indices = self._play_indices_locked()
+                if indices:
+                    self._index = indices[0]
+                    cur = self._tracks[self._index]
+                else:
+                    raise RuntimeError("no tracks available")
         # restart from 0 always for explicit start; also used internally
         self._stop_locked()
         if not os.path.isfile(cur["path"]):
@@ -514,11 +590,8 @@ class MusicPlayer:
         proc = self._proc
         alive = proc is not None and proc.poll() is None
         if not alive:
-            # start current (or first in the active playlist)
-            if self._current_locked() is None:
-                indices = self._play_indices_locked()
-                if indices:
-                    self._index = indices[0]
+            # start current (in shuffle mode: the queue's first track
+            # when nothing is selected yet); handled by _start_current
             self._start_current_locked(restart=True)
             return
         if self._paused:
@@ -559,7 +632,7 @@ class MusicPlayer:
         if self._playlist is not None and \
                 track.get("folder", "") != self._playlist:
             self._playlist = track.get("folder", "")
-            self._history = []
+            self._clear_shuffle_locked()
         self._index = i
         self._start_current_locked(restart=True)
 
@@ -581,14 +654,23 @@ class MusicPlayer:
         indices = self._play_indices_locked()
         if not indices:
             raise RuntimeError("no tracks available")
-        if self._index not in indices:
+        if self._shuffle:
+            if delta > 0:
+                nxt = self._shuffle_next_locked()
+                if nxt is None:
+                    # end of the shuffle queue (repeat off): stop here
+                    self._stop_locked()
+                    return
+                self._index = nxt
+            else:
+                prv = self._shuffle_prev_locked()
+                if prv is not None:
+                    self._index = prv
+                elif self._index not in indices:
+                    self._index = indices[-1]
+                # else: at the queue start, restart the current track
+        elif self._index not in indices:
             self._index = indices[0] if delta >= 0 else indices[-1]
-        elif delta > 0 and self._shuffle:
-            self._history.append(self._index)
-            self._index = self._random_next_locked(indices)
-        elif delta < 0 and self._shuffle and self._history and \
-                self._history[-1] in indices:
-            self._index = self._history.pop()
         else:
             pos = indices.index(self._index)
             newpos = pos + delta
@@ -662,7 +744,7 @@ class MusicPlayer:
         if self._playlist is not None and \
                 self._playlist not in {t.get("folder", "") for t in tracks}:
             self._playlist = None
-            self._history = []
+            self._clear_shuffle_locked()
 
     def _collect_dir(self, root, source, tracks, seen, depth):
         # walk up to depth levels below root (root itself counts as level 0)
@@ -779,8 +861,6 @@ class MusicPlayer:
             if next_index is None:
                 self._index = len(self._tracks) - 1
                 return
-            if self._shuffle and next_index != self._index:
-                self._history.append(self._index)
             self._index = next_index
             cur = self._current_locked()
             if cur and os.path.isfile(cur["path"]):

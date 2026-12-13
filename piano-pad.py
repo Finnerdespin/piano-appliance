@@ -369,17 +369,8 @@ def action_music_shuffle():
 ACTION_HANDLERS["music_shuffle"] = action_music_shuffle
 
 
-# Folder selection by digit key: 1-9 select a folder, 0 plays everything.
-# The key press is deferred briefly (see daemon loop) so typing the PIN to
-# lock does not spray playlist changes.
-FOLDER_DIGIT_DELAY = 0.7
-
-
-def action_playlist_digit(digit):
-    result = api("/api/music", {"action": "playlist", "value": int(digit)})
-    name = result.get("playlist")          # None = all, "" = top level
-    label = "all tracks" if name is None else (name or "(top level)")
-    log(f"playlist {digit}: {label} (digit {result.get('playlist_digit')})")
+# Playlist (folder) selection lives in the phone app and the web panel
+# only; the pad's digit keys feed the PIN buffer exclusively.
 
 
 SELFUPDATE_PATH = os.environ.get("PIANO_SELFUPDATE",
@@ -777,20 +768,9 @@ def daemon():
     last_action = {}
     last_scan = 0.0
     last_locked_log = 0.0
-    pending_digit = None        # deferred folder selection (digit string)
-    pending_digit_at = 0.0
 
     while True:
         now = time.monotonic()
-        if pending_digit is not None and not locked and \
-                not reset_gate.is_pending(now) and \
-                now - pending_digit_at >= FOLDER_DIGIT_DELAY:
-            digit = pending_digit
-            pending_digit = None
-            try:
-                action_playlist_digit(digit)
-            except (urllib.error.URLError, OSError, ValueError) as exc:
-                log(f"playlist {digit} failed: {exc}")
         if idle_timer.expired(now, locked):
             locked = True
             entered = ""
@@ -876,7 +856,6 @@ def daemon():
                 entered = (entered + DIGIT_KEYS[key])[-len(code):]
                 if entered == code:
                     entered = ""
-                    pending_digit = None   # PIN entry wins over folder select
                     if reset_gate.confirm(time.monotonic()):
                         # PIN re-entry after pressing reset: execute, don't lock
                         if not execute_factory_reset():
@@ -889,10 +868,6 @@ def daemon():
                         write_pad_status(locked)
                         schedule_lights(locked,
                                         "unlocked" if not locked else "locked")
-                elif not locked and not reset_gate.is_pending(time.monotonic()):
-                    # Unlocked digit: choose folder (deferred, see loop top).
-                    pending_digit = DIGIT_KEYS[key]
-                    pending_digit_at = time.monotonic()
                 continue
 
             act = keymap.get(key)

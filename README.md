@@ -148,10 +148,14 @@ track ends naturally the player advances to the next one and keeps going,
 stopping at the end of the list.
 
 The Music card has a **search box** (filters by name/source as you type),
-**Shuffle** and **Repeat** (off/all/one) toggles, and an *Up next* line. With
-shuffle on, Next picks a random other track and Prev walks back through the
-history of tracks you came from; repeat-all wraps at the end of the list and
-repeat-one replays the current track.
+**Shuffle** and **Repeat** (off/all/one) toggles, and an *Up next* line. Turning
+shuffle on generates the whole playback queue up front — every song in the
+active playlist exactly once, in random order (the current track stays first,
+so nothing is interrupted). Next and the auto-advance then walk that queue in
+order, Prev walks it backwards, and *Up next* names the real next song. When
+the queue runs out, playback stops; repeat-all generates a fresh queue
+instead (never starting with the track that just finished) and repeat-one
+replays the current track.
 
 Click a track in the panel to expand three actions:
 
@@ -190,10 +194,9 @@ Default bindings (`keymap.json`):
 | `'` | RESET (confirm by PIN) | `Enter` | power off/on + self-update |
 | `.` | shuffle songs on/off | `NumLock` | WiFi hotspot |
 
-While unlocked, digit keys also choose the music folder (see Music): `1`–`9`
-select the 1st–9th folder, `0` plays everything. They still feed the PIN
-buffer, and the folder change is deferred half a second so typing the PIN
-to lock does not spray playlist switches while the code is being typed.
+Digit keys only feed the PIN buffer. Choosing a music folder (playlist) is
+done in the phone app or the web panel (see Music); with nothing selected
+there, playback always covers all songs.
 
 Keys are debounced at 80 ms and the device is re-scanned every 5 s, so
 unplugging the pad is harmless.
@@ -224,7 +227,7 @@ The **Numpad** card on `piano.local` edits everything above without touching
 files:
 
 - **Key map** — a dropdown per remappable key (the 10 digit positions stay
-  fixed for the PIN and folder selection). *Save keys* writes
+  fixed for the PIN). *Save keys* writes
   `~/.config/piano-pad/keymap.json` and restarts `piano-pad.service`, which
   comes back locked. Unknown keys/actions and remapping a digit key are
   rejected with HTTP 400.
@@ -328,14 +331,11 @@ they are ordinary keymap bindings, so they can be remapped in the panel:
 | 7 | `b` (`KEY_B`) | play / pause |
 | 8 | `x` (`KEY_X`) | next track |
 
-The digit keys double as folder selectors while unlocked: **1–9** choose
-the 1st–9th folder (in the panel's sorted folder order, top-level songs
-count as the first folder) and **0** plays all songs again. Only the chosen
-folder is then played (next/prev/auto-advance stay inside it) until you
-pick another folder or `0`. The selection is deferred by 0.7 s after the
-last digit, so typing the PIN to lock does not flip folders mid-code;
-digits always still feed the PIN buffer. (Earlier versions put transport
-on digits 4/5/6 with hold-4 for previous; that has moved to row 2.)
+Folder (playlist) selection is not on the pad: the digit keys only feed the
+PIN buffer. Pick a folder in the phone app or in the panel's **Playlist**
+dropdown — playback (next/prev/auto-advance and the shuffle queue) then
+stays inside it until you pick *All tracks* again; with nothing selected,
+all songs play. (Earlier versions put transport on digits 4/5/6 with hold-4 for previous; that has moved to row 2.)
 
 ### Pad volume keys and SWITCH
 

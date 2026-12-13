@@ -119,12 +119,71 @@ class MusicPlayerTests(unittest.TestCase):
         player.handle("select", first["id"])
         snap = player.handle("shuffle", value=True)
         self.assertTrue(snap["shuffle"])
-        self.assertEqual(snap["up_next_name"], "a random track")
+        # the queue is generated up front: up-next is a real track name
+        self.assertEqual(snap["up_next_name"],
+                         snap["tracks"][snap["up_next_index"]]["name"])
+        self.assertNotEqual(snap["up_next_index"], snap["current"])
         snap = player.handle("next")
         self.assertTrue(snap["playing"])
         self.assertNotEqual(snap["current"], 0)   # never stays on current
         snap = player.handle("shuffle")           # toggle off
         self.assertFalse(snap["shuffle"])
+
+    def test_shuffle_queue_plays_every_track_once(self):
+        player, _ = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        player.handle("select", tracks[0]["id"])
+        snap = player.handle("shuffle", value=True)
+        visited = [snap["current"]]
+        for _ in range(len(tracks) - 1):
+            up_next = snap["up_next_name"]
+            snap = player.handle("next")
+            self.assertTrue(snap["playing"])
+            self.assertEqual(snap["name"], up_next)  # played the queued track
+            visited.append(snap["current"])
+        self.assertEqual(sorted(visited), list(range(len(tracks))))
+        self.assertIsNone(snap["up_next_name"])      # queue exhausted
+        snap = player.handle("next")                 # repeat off: stop
+        self.assertFalse(snap["playing"])
+        self.assertEqual(snap["current"], visited[-1])
+
+    def test_shuffle_prev_walks_the_queue_backwards(self):
+        player, _ = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        player.handle("select", tracks[0]["id"])
+        player.handle("shuffle", value=True)
+        second = player.handle("next")["current"]
+        player.handle("next")
+        snap = player.handle("prev")
+        self.assertEqual(snap["current"], second)
+        snap = player.handle("prev")
+        self.assertEqual(snap["current"], 0)
+
+    def test_shuffle_off_returns_to_sequential(self):
+        player, _ = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        player.handle("select", tracks[0]["id"])
+        player.handle("shuffle", value=True)
+        player.handle("next")
+        player.handle("shuffle", value=False)
+        player.handle("select", tracks[0]["id"])
+        snap = player.handle("next")
+        self.assertEqual(snap["current"], 1)
+        self.assertEqual(snap["up_next_name"], "charlie.mp3")
+
+    def test_shuffle_repeat_all_reshuffles(self):
+        player, _ = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        player.handle("select", tracks[0]["id"])
+        player.handle("shuffle", value=True)
+        player.handle("repeat", value="all")
+        visited = [0]
+        for _ in range(5):
+            snap = player.handle("next")
+            self.assertTrue(snap["playing"])
+            self.assertNotEqual(snap["current"], visited[-1])
+            visited.append(snap["current"])
+        self.assertEqual(set(visited[:3]), {0, 1, 2})  # first pass: all once
 
     def test_select_unknown_track_raises(self):
         player, _ = make_player(self)
