@@ -78,7 +78,7 @@ DEFAULT_KEYMAP = {
     "KEY_4": "reset_defaults",
     # row 6: 0(DIGIT) . NumLock Enter
     "KEY_COMMA": "music_shuffle",
-    "KEY_NUMLOCK": "wifi_hotspot",
+    "KEY_NUMLOCK": "bluetooth_toggle",
     "KEY_KPENTER": "power_toggle",
 }
 
@@ -104,5 +104,5 @@ ACTIONS = {
     "music_stop": "Music: stop",
     "music_shuffle": "Music: shuffle on/off",
     "power_toggle": "Power off/on (appliance)",
-    "wifi_hotspot": "Toggle local WiFi hotspot (no internet)",
+    "bluetooth_toggle": "Toggle Bluetooth (phone app)",
 }

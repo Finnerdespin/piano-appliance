@@ -101,7 +101,7 @@ log "pulled $(git rev-parse --short HEAD): $(git log -1 --format=%s)"
 # Compile BEFORE installing anything.
 run_app python3 -m py_compile \
   piano.py piano-web.py piano-pad.py music_player.py \
-  pad_config.py sayo_lights.py a49_font.py a49_display.py
+  pad_config.py sayo_lights.py a49_font.py a49_display.py piano-bt.py
 log "compile ok"
 
 # Scripts.
@@ -113,6 +113,7 @@ install -o "$APP_USER" -g "$APP_USER" -m 644 music_player.py "$BIN_DIR/music_pla
 install -o "$APP_USER" -g "$APP_USER" -m 644 pad_config.py   "$BIN_DIR/pad_config.py"
 install -o "$APP_USER" -g "$APP_USER" -m 644 sayo_lights.py  "$BIN_DIR/sayo_lights.py"
 install -o "$APP_USER" -g "$APP_USER" -m 644 a49_font.py     "$BIN_DIR/a49_font.py"
+install -o "$APP_USER" -g "$APP_USER" -m 644 piano-bt.py     "$BIN_DIR/piano-bt.py"
 
 # User units.
 mkdir -p "$USER_UNITS"
@@ -128,6 +129,9 @@ sed -e "s#User=finn#User=$APP_USER#" \
     -e "s#/run/user/1000#/run/user/$APP_UID#" \
     -e "s#/home/finn#$APP_HOME#g" \
     deploy/piano-web.service > /etc/systemd/system/piano-web.service
+sed -e "s#/home/finn#$APP_HOME#g" \
+    deploy/piano-bt.service > /etc/systemd/system/piano-bt.service
+systemctl enable piano-bt.service >/dev/null 2>&1 || true
 
 for rule in 60-sayo-numpad.rules 29-komplete-kontrol.rules; do
   sed -e "s#GROUP=\"finn\"#GROUP=\"$APP_USER\"#g" "deploy/$rule" \
@@ -153,7 +157,7 @@ runuser -u "$APP_USER" -- env XDG_RUNTIME_DIR="/run/user/$APP_UID" \
   >/dev/null 2>&1 || true
 
 log "restarting services"
-systemctl restart piano-web.service
+systemctl restart piano-web.service piano-bt.service
 runuser -u "$APP_USER" -- env XDG_RUNTIME_DIR="/run/user/$APP_UID" \
   systemctl --user restart piano.service piano-pad.service piano-display.service
 

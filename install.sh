@@ -47,6 +47,7 @@ install -m 644 "$REPO_DIR/music_player.py" "$BIN_DIR/music_player.py"
 install -m 644 "$REPO_DIR/pad_config.py"   "$BIN_DIR/pad_config.py"
 install -m 644 "$REPO_DIR/sayo_lights.py"  "$BIN_DIR/sayo_lights.py"
 install -m 644 "$REPO_DIR/a49_font.py"     "$BIN_DIR/a49_font.py"
+install -m 644 "$REPO_DIR/piano-bt.py"     "$BIN_DIR/piano-bt.py"
 
 # Keep local edits: only seed the sample files when they do not exist yet.
 [ -f "$CONFIG_DIR/config.json" ] || install -m 644 "$REPO_DIR/config.example.json" "$CONFIG_DIR/config.json"
@@ -63,6 +64,8 @@ sed -e "s#User=finn#User=$USER_NAME#" \
     -e "s#/run/user/1000#/run/user/$USER_ID#" \
     -e "s#/home/finn#$HOME_DIR#g" \
     "$REPO_DIR/deploy/piano-web.service" | sudo tee /etc/systemd/system/piano-web.service >/dev/null
+sed -e "s#/home/finn#$HOME_DIR#g" \
+    "$REPO_DIR/deploy/piano-bt.service" | sudo tee /etc/systemd/system/piano-bt.service >/dev/null
 
 echo "==> Installing udev rules for the SayoDevice Numpad MQ and the A49 display"
 sed -e "s#GROUP=\"finn\"#GROUP=\"$USER_NAME\"#g" \
@@ -94,6 +97,7 @@ systemctl --user enable --now piano-pad.service
 systemctl --user enable --now piano-display.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now piano-web.service
+sudo systemctl enable --now piano-bt.service
 
 cat <<EOF
 

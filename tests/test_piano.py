@@ -628,17 +628,22 @@ class ResetGateTests(unittest.TestCase):
         self.assertEqual(self.pad.RESET_FLASH_RGB, [255, 0, 0])
         self.assertEqual(self.pad.RESET_FLASH_OFF_RGB, [0, 0, 0])
 
-    def test_spawn_wifi_hotspot_missing_helper(self):
-        old = self.pad.WIFI_HELPER_PATH
-        self.pad.WIFI_HELPER_PATH = "/nonexistent/piano-wifi-hotspot"
+    def test_toggle_bluetooth_flag(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        old = self.pad.BT_FLAG_PATH
+        self.pad.BT_FLAG_PATH = os.path.join(tmp.name, "bt-enabled")
         try:
-            self.assertFalse(self.pad.spawn_wifi_hotspot())
+            self.assertTrue(self.pad.toggle_bluetooth_flag())
+            self.assertTrue(os.path.exists(self.pad.BT_FLAG_PATH))
+            self.assertFalse(self.pad.toggle_bluetooth_flag())
+            self.assertFalse(os.path.exists(self.pad.BT_FLAG_PATH))
         finally:
-            self.pad.WIFI_HELPER_PATH = old
+            self.pad.BT_FLAG_PATH = old
 
-    def test_hotspot_allowed_only_unlocked(self):
-        self.assertFalse(self.pad.hotspot_allowed(True))
-        self.assertTrue(self.pad.hotspot_allowed(False))
+    def test_bluetooth_allowed_only_unlocked(self):
+        self.assertFalse(self.pad.bluetooth_allowed(True))
+        self.assertTrue(self.pad.bluetooth_allowed(False))
 
     def test_music_shuffle_handler_toggles_via_api(self):
         calls = []

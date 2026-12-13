@@ -339,6 +339,7 @@ ACTION_HANDLERS = {
                            log("music stop")),
     "music_shuffle": None,  # filled in below
     "power_toggle": None,  # handled specially in daemon(): works locked/off
+    "bluetooth_toggle": None,  # handled specially in daemon() (#23)
 }
 
 
@@ -465,34 +466,29 @@ def spawn_selfupdate():
     log("self-update: helper started (git pull + reinstall + restart)")
 
 
-WIFI_HELPER_PATH = os.environ.get("PIANO_WIFI_HELPER",
-                                  "/usr/local/bin/piano-wifi-hotspot")
+BT_FLAG_PATH = os.path.join(CONFIG_DIR, "bt-enabled")
 
 
-def hotspot_allowed(locked):
-    """The hotspot toggle needs an unlocked pad (unlike power wake)."""
+def bluetooth_allowed(locked):
+    """The Bluetooth toggle needs an unlocked pad (unlike power wake)."""
     return not locked
 
 
-def spawn_wifi_hotspot():
-    """Toggle the Pi's local WiFi hotspot via the root helper (detached).
-
-    The hotspot is a plain local subnet at 10.42.0.1 — no internet through
-    it — mainly so a phone/laptop can reach piano.local anywhere.
-    """
-    if not os.path.isfile(WIFI_HELPER_PATH):
-        log("wifi hotspot: helper not installed yet (deployed with update)")
-        return False
+def toggle_bluetooth_flag():
+    """Toggle the flag file the piano-bt service watches.  True = now on."""
     try:
-        subprocess.Popen(
-            ["sudo", "-n", WIFI_HELPER_PATH],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True)
+        if os.path.exists(BT_FLAG_PATH):
+            os.remove(BT_FLAG_PATH)
+            log("bluetooth off")
+            return False
+        os.makedirs(os.path.dirname(BT_FLAG_PATH), exist_ok=True)
+        with open(BT_FLAG_PATH, "w", encoding="utf-8") as fh:
+            fh.write("on\n")
+        log("bluetooth on: discoverable as 'Piano' — connect from the phone app")
+        return True
     except OSError as exc:
-        log(f"wifi hotspot: could not start helper ({exc})")
+        log(f"bluetooth toggle failed ({exc})")
         return False
-    log("wifi hotspot toggle requested (see piano-wifi.log)")
-    return True
 
 
 def execute_factory_reset():
@@ -939,17 +935,17 @@ def daemon():
                     # them itself — no SSH needed from another machine.
                     spawn_selfupdate()
                 continue
-            if act == "wifi_hotspot":
-                # Local WiFi hotspot: toggle only while unlocked (it may
+            if act == "bluetooth_toggle":
+                # Phone Bluetooth: toggle only while unlocked (it may
                 # still be used while the appliance is off).
-                if not hotspot_allowed(locked):
-                    log("hotspot ignored while locked (unlock with PIN first)")
+                if not bluetooth_allowed(locked):
+                    log("bluetooth ignored while locked (unlock with PIN first)")
                     continue
                 stamp = time.monotonic()
                 if stamp - last_action.get(key, 0) < 0.08:
                     continue
                 last_action[key] = stamp
-                spawn_wifi_hotspot()
+                toggle_bluetooth_flag()
                 continue
             if power_off:
                 # Digits above may still feed the PIN buffer, but all other
