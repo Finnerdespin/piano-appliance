@@ -501,7 +501,7 @@ def find_sfx(event):
     """Path of the sample for an event ('locked', 'button', ...), or None."""
     names = [event]
     if event == "button":
-        names.append("button_click")
+        names.extend(["button_click", "button_clicked"])
     for name in names:
         for ext in _SFX_EXTS:
             path = os.path.join(SFX_DIR, name + ext)
