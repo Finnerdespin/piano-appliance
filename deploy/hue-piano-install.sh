@@ -54,7 +54,7 @@ if [[ ! -d "$Z2M_DIR/.git" ]]; then
 fi
 corepack enable
 corepack prepare pnpm@11.26.0 --activate
-(cd "$Z2M_DIR" && pnpm install --frozen-lockfile)
+(cd "$Z2M_DIR" && pnpm install --frozen-lockfile && pnpm run build)
 
 SERIAL_PORT="$(ls /dev/serial/by-id/*SONOFF* 2>/dev/null | head -1 || true)"
 if [[ -z "$SERIAL_PORT" ]]; then

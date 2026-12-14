@@ -4,6 +4,7 @@ After=network.target
 
 [Service]
 Type=simple
+Environment=PATH=/home/finn/.local/node/current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 WorkingDirectory=/home/finn/.local/share/zigbee2mqtt
 ExecStart=/home/finn/.local/node/current/bin/node /home/finn/.local/share/zigbee2mqtt/index.js
 Restart=always
