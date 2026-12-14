@@ -5,6 +5,7 @@ Stdlib only. Playback uses ffplay (PipeWire/Pulse compat) so it mixes with
 the running FluidSynth. USB media are discovered best-effort via lsblk/udisksctl.
 """
 
+import json
 import os
 import random
 import re
@@ -17,6 +18,7 @@ AUDIO_EXTS = {
     ".mp3", ".flac", ".wav", ".ogg", ".oga", ".opus", ".m4a", ".aac", ".wma",
 }
 MUSIC_DIR = os.path.expanduser("~/.local/share/piano/music")
+STATE_PATH = os.path.expanduser("~/.local/share/piano/music_state.json")
 SCAN_ROOTS = ("/media", "/run/media", "/mnt")
 MAX_UPLOAD = 200 * 1024 * 1024
 
@@ -56,8 +58,11 @@ class MusicPlayer:
         self._started_at = None       # monotonic time the position was 0
         self._paused_since = None
         self._duration_cache = {}
+        self._last_saved = 0.0
+        self._save_interval = 5.0     # seconds between position checkpoints
         os.makedirs(MUSIC_DIR, exist_ok=True)
         self._scan_locked()
+        self._restore_state_locked()
         t = threading.Thread(target=self._watch_loop, daemon=True)
         t.start()
 
@@ -110,9 +115,16 @@ class MusicPlayer:
                 self._set_playlist_locked(value)
             elif action == "playlist_digit":
                 self._set_playlist_digit_locked(value)
+            elif action == "seek":
+                self._seek_locked(value)
             else:
                 raise ValueError("unsupported action")
-            return self._snapshot_locked()
+            result = self._snapshot_locked()
+            if action in ("play", "start", "next", "prev", "stop", "select",
+                          "delete", "shuffle", "repeat", "volume",
+                          "playlist", "playlist_digit", "seek"):
+                self._save_state_locked(force=(action != "seek"))
+            return result
 
     def _clear_shuffle_locked(self):
         self._shuffle_order = []
@@ -282,14 +294,150 @@ class MusicPlayer:
             except (OSError, AttributeError):
                 pass
 
+    def _seek_locked(self, value):
+        """Seek within the current track. value is seconds (number) or
+        {"seconds": n} / {"percent": 0-100}."""
+        if isinstance(value, dict):
+            if "percent" in value:
+                try:
+                    pct = float(value["percent"])
+                except (TypeError, ValueError):
+                    raise ValueError("seek percent must be a number") from None
+                cur = self._current_locked()
+                dur = cur.get("duration") if cur else None
+                if not dur:
+                    raise ValueError("track duration unknown")
+                target = (max(0.0, min(100.0, pct)) / 100.0) * float(dur)
+            elif "seconds" in value:
+                try:
+                    target = float(value["seconds"])
+                except (TypeError, ValueError):
+                    raise ValueError("seek seconds must be a number") from None
+            else:
+                raise ValueError("seek needs seconds or percent")
+        else:
+            try:
+                target = float(value)
+            except (TypeError, ValueError):
+                raise ValueError("seek must be a number of seconds") from None
+        cur = self._current_locked()
+        if cur is None:
+            raise RuntimeError("no track selected")
+        duration = cur.get("duration")
+        if duration:
+            target = max(0.0, min(float(duration), target))
+        else:
+            target = max(0.0, target)
+        proc = self._proc
+        alive = proc is not None and proc.poll() is None
+        was_paused = bool(self._paused) if alive else False
+        # restarting ffplay is the reliable way to seek
+        self._stop_locked()
+        self._spawn_locked(cur["path"], start_sec=target)
+        if was_paused and self._proc is not None:
+            try:
+                os.kill(self._proc.pid, signal.SIGSTOP)
+                self._paused = True
+                self._paused_since = time.monotonic()
+            except (OSError, AttributeError):
+                self._paused = False
+                self._paused_since = None
+
+    def _state_payload_locked(self):
+        cur = self._current_locked()
+        return {
+            "version": 1,
+            "path": cur["path"] if cur else None,
+            "elapsed": round(self._elapsed_locked(), 2),
+            "playing": bool(self._proc is not None
+                            and self._proc.poll() is None
+                            and not self._paused),
+            "paused": bool(self._proc is not None
+                           and self._proc.poll() is None
+                           and self._paused),
+            "playlist": self._playlist,
+            "shuffle": self._shuffle,
+            "repeat": self._repeat,
+            "volume": self._volume,
+            "saved_at": time.time(),
+        }
+
+    def _save_state_locked(self, force=False):
+        now = time.monotonic()
+        if not force and (now - self._last_saved) < self._save_interval:
+            return
+        self._last_saved = now
+        try:
+            os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+            tmp = STATE_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self._state_payload_locked(), fh)
+            os.replace(tmp, STATE_PATH)
+        except Exception:
+            pass
+
+    def _restore_state_locked(self):
+        try:
+            with open(STATE_PATH, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+        except Exception:
+            return
+        if not isinstance(st, dict):
+            return
+        # Restore settings first.
+        if st.get("repeat") in ("off", "all", "one"):
+            self._repeat = st["repeat"]
+        try:
+            self._volume = max(0, min(100, int(float(st.get("volume", self._volume)))))
+        except (TypeError, ValueError):
+            pass
+        folders = {t.get("folder", "") for t in self._tracks}
+        pl = st.get("playlist")
+        if pl is None or (isinstance(pl, str) and pl in folders):
+            self._playlist = pl
+        want_shuffle = bool(st.get("shuffle"))
+        # Restore current track by path.
+        path = st.get("path")
+        if path:
+            for i, t in enumerate(self._tracks):
+                if t["path"] == path:
+                    self._index = i
+                    break
+        if want_shuffle:
+            self._shuffle = True
+            self._build_shuffle_locked()
+            # keep current track position if it was in queue
+            if self._index in self._shuffle_order:
+                self._shuffle_pos = self._shuffle_order.index(self._index)
+        # Resume playback position (best-effort). Restore as paused (never
+        # autoplay on boot/service restart) so position is kept without
+        # surprising audio; the user/power-toggle resumes explicitly.
+        try:
+            elapsed = float(st.get("elapsed") or 0)
+        except (TypeError, ValueError):
+            elapsed = 0.0
+        cur = self._current_locked()
+        was_active = bool(st.get("playing")) or bool(st.get("paused"))
+        if cur and was_active and os.path.isfile(cur["path"]):
+            try:
+                self._spawn_locked(cur["path"], start_sec=max(0.0, elapsed))
+                if self._proc is not None:
+                    os.kill(self._proc.pid, signal.SIGSTOP)
+                    self._paused = True
+                    self._paused_since = time.monotonic()
+            except Exception:
+                self._proc = None
+                self._paused = False
+                self._started_at = None
+                self._paused_since = None
+
     def _apply_sink_volume_locked(self):
         """Set the ffplay stream volume live via pactl; True on success."""
-        import json as _json
         rc, out, _ = _run(["pactl", "-f", "json", "list", "sink-inputs"], timeout=3)
         if rc != 0 or not out.strip():
             return False
         try:
-            entries = _json.loads(out)
+            entries = json.loads(out)
         except ValueError:
             return False
         for entry in entries or []:
@@ -513,12 +661,19 @@ class MusicPlayer:
 
     def _stop_locked(self):
         proc = self._proc
+        was_paused = self._paused
         self._proc = None
         self._paused = False
         self._started_at = None
         self._paused_since = None
         if proc is None:
             return
+        if was_paused:
+            # a SIGSTOPped process only handles SIGTERM after SIGCONT
+            try:
+                os.kill(proc.pid, signal.SIGCONT)
+            except OSError:
+                pass
         try:
             proc.terminate()
         except Exception:
@@ -848,6 +1003,8 @@ class MusicPlayer:
                 return
             rc = proc.poll()
             if rc is None:
+                # periodic position checkpoint so reboot/power-loss can resume
+                self._save_state_locked(force=False)
                 return
             # process ended; if it was stopped/cleared by an action, _proc would differ
             # (we hold lock, and actions also take lock). So this is a natural end.
@@ -860,13 +1017,18 @@ class MusicPlayer:
             next_index = self._advance_index_locked()
             if next_index is None:
                 self._index = len(self._tracks) - 1
+                self._started_at = None
+                self._paused_since = None
+                self._save_state_locked(force=True)
                 return
             self._index = next_index
             cur = self._current_locked()
             if cur and os.path.isfile(cur["path"]):
                 try:
                     self._spawn_locked(cur["path"], start_sec=0)
+                    self._save_state_locked(force=True)
                 except Exception:
                     # could not play next; leave stopped
                     self._proc = None
                     self._paused = False
+                    self._save_state_locked(force=True)

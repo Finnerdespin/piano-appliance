@@ -70,6 +70,11 @@ _lock = threading.Lock()
 _midi_out = None
 _midi_name = None
 _player = MusicPlayer()
+# Restore persisted music volume; player state file is the source of truth.
+try:
+    _player.set_volume(load_config().get("music_volume", _player.snapshot().get("volume", 100)))
+except Exception:
+    pass
 # Music was playing when the appliance was last switched off (only then is
 # it resumed on power-on).  Module global, set/cleared by api_power().
 _power_was_playing = False
@@ -603,7 +608,7 @@ def api_music(body):
     action = str(body.get("action", ""))
     if action in ("select", "delete"):
         return _player.handle(action, body.get("id"))
-    if action in ("shuffle", "repeat", "volume", "playlist"):
+    if action in ("shuffle", "repeat", "volume", "playlist", "seek"):
         result = _player.handle(action, value=body.get("value"))
         if action == "volume":
             cfg = load_config()
@@ -1262,6 +1267,14 @@ PAGE = r"""<!doctype html>
       <span class="pill" id="music-source-pill" style="display:none"><span id="t-music-source"></span></span>
     </div>
     <div id="music-now" style="font-size:15px; margin-bottom:10px; min-height:22px; color:var(--text)">No track selected.</div>
+    <div style="margin-bottom:10px">
+      <input type="range" id="music-seek" min="0" max="1000" value="0" style="width:100%" disabled
+             oninput="musicSeekPreview(this.value)" onchange="musicSeekCommit(this.value)">
+      <div class="row" style="justify-content:space-between; margin-top:4px">
+        <span class="hint" id="music-elapsed" style="margin:0">0:00</span>
+        <span class="hint" id="music-duration" style="margin:0">0:00</span>
+      </div>
+    </div>
     <div class="row" style="margin-bottom:12px">
       <button onclick="musicAction('start')">Restart</button>
       <button class="primary" id="music-play" onclick="musicAction('play')">Play</button>
@@ -1642,6 +1655,27 @@ function esc(s) {
   return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+function fmtTime(sec) {
+  sec = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), ss = sec % 60;
+  return h ? (h + ':' + String(m).padStart(2,'0') + ':' + String(ss).padStart(2,'0'))
+           : (m + ':' + String(ss).padStart(2,'0'));
+}
+let musicSeekDragging = false;
+function musicSeekPreview(v) {
+  musicSeekDragging = true;
+  const dur = (musicState && musicState.duration_s) || 0;
+  const sec = dur ? (Number(v) / 1000) * dur : 0;
+  const el = $('music-elapsed'); if (el) el.textContent = fmtTime(sec);
+}
+async function musicSeekCommit(v) {
+  musicSeekDragging = false;
+  const dur = (musicState && musicState.duration_s) || 0;
+  if (!dur) return;
+  const sec = (Number(v) / 1000) * dur;
+  try { renderMusic(await api('/api/music', {action:'seek', value: sec})); }
+  catch (e) { toast(e.message, true); }
+}
 function renderMusic(s) {
   musicState = s;
   const hasCurrent = s && s.current >= 0 && s.name;
@@ -1651,6 +1685,17 @@ function renderMusic(s) {
   $('t-music').textContent = playing ? 'playing' : (paused ? 'paused' : 'stopped');
   $('music-play').textContent = playing ? 'Pause' : (paused ? 'Resume' : 'Play');
   $('music-now').textContent = hasCurrent ? s.name : 'No track selected.';
+  const dur = Number(s && s.duration_s) || 0;
+  const elp = Math.min(Number(s && s.elapsed_s) || 0, dur || Infinity);
+  const seek = $('music-seek');
+  if (seek) {
+    seek.disabled = !dur || !hasCurrent;
+    if (!musicSeekDragging) {
+      seek.value = dur ? Math.round((elp / dur) * 1000) : 0;
+      const el = $('music-elapsed'); if (el) el.textContent = fmtTime(elp);
+      const du = $('music-duration'); if (du) du.textContent = fmtTime(dur);
+    }
+  }
   const sp = $('music-source-pill');
   if (hasCurrent && s.source) {
     sp.style.display = '';

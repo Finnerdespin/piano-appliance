@@ -595,8 +595,18 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, 0, 4, 0, 0);
 
         progressView = new ProgressView(this);
+        progressView.setOnSeekFraction(f -> {
+            if (durationMs <= 0) return;
+            long sec = Math.max(0, Math.min(durationMs / 1000L, Math.round((durationMs / 1000.0) * f)));
+            bg.execute(() -> {
+                JSONObject snap = sendMusic("seek", null, (int) sec);
+                if (snap != null) ui.post(() -> applyMusic(snap));
+            });
+        });
+        // the view itself is taller than the visible track so it is easy
+        // to hit with a thumb; onDraw keeps the gold line thin
         add(card, progressView, ViewGroup.LayoutParams.MATCH_PARENT,
-                dpi(4), 0, 14, 0, 0);
+                dpi(24), 0, 2, 0, 0);
 
         LinearLayout times = row();
         elapsedText = text("0:00", 10, MUTED, true);
@@ -910,8 +920,10 @@ public class MainActivity extends Activity {
         long elapsed = baseElapsedMs
                 + (playing ? SystemClock.elapsedRealtime() - baseAt : 0);
         if (durationMs > 0 && elapsed > durationMs) elapsed = durationMs;
-        progressView.setFraction(durationMs > 0
-                ? (float) elapsed / durationMs : 0f);
+        if (!progressView.dragging) {
+            progressView.setFraction(durationMs > 0
+                    ? (float) elapsed / durationMs : 0f);
+        }
         elapsedText.setText(formatTime(elapsed));
         durationText.setText(durationMs > 0 ? formatTime(durationMs) : "--:--");
     }
@@ -1845,14 +1857,17 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Thin gold progress track with a leading knob. */
+    /** Thin gold progress track with a leading knob; tap/drag to seek. */
     private static final class ProgressView extends View {
+        interface OnSeek { void onSeek(float fraction); }
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private float fraction = 0f;
+        boolean dragging = false;
+        private OnSeek onSeek;
 
-        ProgressView(Context context) {
-            super(context);
-        }
+        ProgressView(Context context) { super(context); }
+
+        void setOnSeekFraction(OnSeek cb) { this.onSeek = cb; setClickable(true); }
 
         void setFraction(float value) {
             float clamped = Math.max(0f, Math.min(1f, value));
@@ -1861,21 +1876,52 @@ public class MainActivity extends Activity {
             invalidate();
         }
 
+        private void seekTo(float x) {
+            int w = getWidth();
+            float inset = Math.max(6f, getHeight() * 0.17f);
+            float span = Math.max(1f, w - inset * 2);
+            fraction = Math.max(0f, Math.min(1f, (x - inset) / span));
+            invalidate();
+        }
+
+        @Override public boolean onTouchEvent(android.view.MotionEvent e) {
+            if (onSeek == null) return super.onTouchEvent(e);
+            switch (e.getActionMasked()) {
+                case android.view.MotionEvent.ACTION_DOWN:
+                    dragging = true; getParent().requestDisallowInterceptTouchEvent(true);
+                    seekTo(e.getX()); return true;
+                case android.view.MotionEvent.ACTION_MOVE:
+                    seekTo(e.getX()); return true;
+                case android.view.MotionEvent.ACTION_UP:
+                case android.view.MotionEvent.ACTION_CANCEL:
+                    seekTo(e.getX()); dragging = false;
+                    if (onSeek != null) onSeek.onSeek(fraction);
+                    performClick(); return true;
+                default: return super.onTouchEvent(e);
+            }
+        }
+
+        @Override public boolean performClick() { return super.performClick(); }
+
         @Override protected void onDraw(Canvas canvas) {
             int w = getWidth();
             float h = getHeight();
             float mid = h / 2f;
-            float inset = h * 0.5f;
+            float track = Math.max(3f, h * 0.17f);
+            float radius = track / 2f;
+            float top = mid - radius;
             paint.setStyle(Paint.Style.FILL);
             paint.setColor(0xFF2B2F3A);
-            canvas.drawRoundRect(new RectF(0, 0, w, h), mid, mid, paint);
+            canvas.drawRoundRect(new RectF(0, top, w, top + track), radius, radius, paint);
 
-            float end = inset + (w - inset * 2) * fraction;
+            float knob = track * (dragging ? 1.9f : 1.3f);
+            float inset = Math.max(6f, track);
+            float end = inset + Math.max(0f, w - inset * 2) * fraction;
             paint.setColor(ACCENT);
-            canvas.drawRoundRect(new RectF(0, 0, Math.max(end, h * 0.35f), h),
-                    mid, mid, paint);
+            canvas.drawRoundRect(new RectF(0, top, Math.max(end, track), top + track),
+                    radius, radius, paint);
 
-            canvas.drawCircle(end, mid, h * 0.9f, paint);
+            canvas.drawCircle(end, mid, knob / 2f, paint);
         }
     }
 }

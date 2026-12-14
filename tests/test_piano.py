@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import types
 import unittest
 
@@ -59,18 +60,27 @@ def make_player(testcase, files=("alpha.mp3", "bravo.mp3", "charlie.mp3")):
         with open(path, "wb") as fh:
             fh.write(b"not real audio")
     old_dir, old_roots = music_player.MUSIC_DIR, music_player.SCAN_ROOTS
+    old_state = music_player.STATE_PATH
     music_player.MUSIC_DIR = music_dir
     music_player.SCAN_ROOTS = ()
+    music_player.STATE_PATH = os.path.join(tmp.name, "music_state.json")
     testcase.addCleanup(setattr, music_player, "MUSIC_DIR", old_dir)
     testcase.addCleanup(setattr, music_player, "SCAN_ROOTS", old_roots)
+    testcase.addCleanup(setattr, music_player, "STATE_PATH", old_state)
     music_player.MusicPlayer._mount_removable_best_effort = lambda self: None
     player = music_player.MusicPlayer()
 
     def fake_spawn(path, start_sec=0):
         player._proc = FakeProc()
         player._paused = False
+        player._paused_since = None
+        player._started_at = time.monotonic() - float(start_sec or 0)
 
     player._spawn_locked = fake_spawn
+    # SIGSTOP/SIGCONT on the fake pid would fail; make signals a no-op.
+    real_kill = music_player.os.kill
+    music_player.os.kill = lambda pid, sig: None
+    testcase.addCleanup(setattr, music_player.os, "kill", real_kill)
     testcase.addCleanup(player.handle, "stop")
     return player, music_dir
 
@@ -112,6 +122,56 @@ class MusicPlayerTests(unittest.TestCase):
         self.assertEqual(player.handle("repeat")["repeat"], "all")
         self.assertEqual(player.handle("repeat")["repeat"], "one")
         self.assertEqual(player.handle("repeat")["repeat"], "off")
+
+    def test_seek_clamps_and_returns_elapsed(self):
+        player, _ = make_player(self)
+        first = player.snapshot()["tracks"][0]
+        player.handle("select", first["id"])
+        # no duration known for dummy files -> seek still sets position
+        snap = player.handle("seek", value=12.5)
+        self.assertTrue(snap["playing"])
+        self.assertGreaterEqual(snap["elapsed_s"], 12.0)
+        snap = player.handle("seek", value=-5)
+        self.assertGreaterEqual(snap["elapsed_s"], 0.0)
+
+    def test_seek_paused_stays_paused(self):
+        player, _ = make_player(self)
+        first = player.snapshot()["tracks"][0]
+        player.handle("select", first["id"])
+        player.handle("play")  # pause
+        self.assertTrue(player.snapshot()["paused"])
+        snap = player.handle("seek", value=7)
+        self.assertTrue(snap["paused"])
+        self.assertFalse(snap["playing"])
+        self.assertGreaterEqual(snap["elapsed_s"], 6.5)
+
+    def test_resume_state_after_restart(self):
+        player, _ = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        player.handle("select", tracks[1]["id"])
+        player.handle("shuffle", value=True)
+        player.handle("seek", value=9)
+        player.handle("play")  # pause -> saves paused position
+        snap = player.snapshot()
+        self.assertTrue(snap["paused"])
+        # simulate restart: new player over same dirs/state; its own
+        # construction-time restore must also use a fake spawn
+        def fake_spawn(self_, path, start_sec=0):
+            self_._proc = FakeProc()
+            self_._paused = False
+            self_._paused_since = None
+            self_._started_at = time.monotonic() - float(start_sec or 0)
+        real_spawn = music_player.MusicPlayer._spawn_locked
+        music_player.MusicPlayer._spawn_locked = fake_spawn
+        self.addCleanup(setattr, music_player.MusicPlayer,
+                        "_spawn_locked", real_spawn)
+        player2 = music_player.MusicPlayer()
+        self.addCleanup(player2.handle, "stop")
+        snap2 = player2.snapshot()
+        self.assertEqual(snap2["name"], tracks[1]["name"])
+        self.assertTrue(snap2["paused"])
+        self.assertGreaterEqual(snap2["elapsed_s"], 8.5)
+        self.assertTrue(snap2["shuffle"])
 
     def test_shuffle_toggle_and_next(self):
         player, _ = make_player(self)

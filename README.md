@@ -116,7 +116,7 @@ upload and download.
 | `POST /api/midi` | Note on/off, CC, program, pitch bend, all-notes-off. |
 | `POST /api/upload` | Soundfont upload (raw body + `X-Filename`). |
 | `GET /api/music` | Music library + playback snapshot. |
-| `POST /api/music` | `{"action": "play" \| "start" \| "next" \| "prev" \| "stop" \| "scan"}`, `{"action": "select" \| "delete", "id": N}`, or `{"action": "shuffle", "value": true/false}` / `{"action": "repeat", "value": "off\|all\|one"}` |
+| `POST /api/music` | `{"action": "play" \| "start" \| "next" \| "prev" \| "stop" \| "scan"}`, `{"action": "select" \| "delete", "id": N}`, `{"action": "shuffle", "value": true/false}` / `{"action": "repeat", "value": "off\|all\|one"}`, or `{"action": "seek", "value": seconds}` (also accepts `{"seconds": n}` / `{"percent": 0-100}`) |
 | `GET /api/music/download?id=N` | Download a library track as the original file. |
 | `POST /api/music/upload` | Audio upload (raw body + `X-Filename`, max 200 MB). |
 | `GET /api/health` | Service states, pad connection, disk/CPU temp, track count, uptime. |
@@ -156,6 +156,18 @@ order, Prev walks it backwards, and *Up next* names the real next song. When
 the queue runs out, playback stops; repeat-all generates a fresh queue
 instead (never starting with the track that just finished) and repeat-one
 replays the current track.
+
+The progress bar above the transport row is a scrubber: drag or tap it in
+the panel, or drag it in the phone app, to seek. Seeking restarts `ffplay` at
+the requested position (the reliable way to seek with `ffplay`'s plain output)
+and keeps a paused track paused.
+
+The player also keeps a small state file
+(`~/.local/share/piano/music_state.json`): current track, position, playlist,
+shuffle/repeat and volume are checkpointed every few seconds and on
+every explicit action. After a reboot, service restart or power cycle the
+library and position come back **paused** at the saved spot (never autoplay),
+so a power-on/resume continues where you left off.
 
 Click a track in the panel to expand three actions:
 
@@ -306,12 +318,12 @@ connection (e.g. Hackernet) on the same interface.
 
 `android/` is a dependency-free Android app (plain Java, no Gradle) with a
 dark gold-on-black control surface. It auto-connects to the bonded
-`Piano` device and shows now playing with an interpolated progress bar,
-transport (restart / previous / play-pause / next / shuffle), master and
-music volume, power and service restarts behind confirm dialogs, and the
-music library with search plus folder chips. The header pill connects or
-disconnects; the connect screen lists paired devices and explains the
-pad's key 23.
+`Piano` device and shows now playing with an interpolated progress bar
+(drag it to seek), transport (restart / previous / play-pause / next /
+shuffle), master and music volume, power and service restarts behind
+confirm dialogs, and the music library with search plus folder chips.
+The header pill connects or disconnects; the connect screen lists paired
+devices and explains the pad's key 23.
 
 Build it with `android/build.sh` (needs JDK, Android SDK platform 34 and
 build-tools; outputs `android/build/piano.apk`), then
