@@ -145,20 +145,23 @@ class MusicPlayerTests(unittest.TestCase):
         self.assertFalse(snap["playing"])
         self.assertGreaterEqual(snap["elapsed_s"], 6.5)
 
-    def test_duck_pauses_and_unduck_resumes(self):
+    def test_duck_dips_volume_without_pausing(self):
         player, _ = make_player(self)
         first = player.snapshot()["tracks"][0]
         snap = player.handle("select", first["id"])
         self.assertTrue(snap["playing"])
         snap = player.handle("duck")
-        self.assertTrue(snap["paused"])
+        self.assertTrue(snap["playing"])           # dips, never pauses
+        self.assertFalse(snap["paused"])
         self.assertTrue(snap["ducked"])
-        self.assertFalse(snap["playing"])
+        self.assertEqual(player._effective_volume_locked(),
+                         round(snap["volume"] * music_player.DUCK_FACTOR))
         snap = player.handle("duck")               # duplicate duck keeps it
         self.assertTrue(snap["ducked"])
         snap = player.handle("unduck")
         self.assertTrue(snap["playing"])
         self.assertFalse(snap["ducked"])
+        self.assertEqual(player._effective_volume_locked(), snap["volume"])
         # user-paused player must not be resumed by unduck
         player.handle("play")                      # pause (user)
         snap = player.handle("duck")
@@ -172,14 +175,16 @@ class MusicPlayerTests(unittest.TestCase):
         player, _ = make_player(self)
         first = player.snapshot()["tracks"][0]
         player.handle("select", first["id"])
-        player.handle("duck")                      # SFX pause
-        snap = player.handle("play")               # manual resume wins
-        self.assertTrue(snap["playing"])
+        player.handle("duck")                      # SFX volume dip
+        snap = player.handle("play")               # manual pause wins
+        self.assertTrue(snap["paused"])
         self.assertFalse(snap["ducked"])
-        player.handle("play")                      # user pauses again
         snap = player.handle("unduck")             # stale unduck: no-op
         self.assertTrue(snap["paused"])
         self.assertFalse(snap["playing"])
+        snap = player.handle("play")               # manual resume, full vol
+        self.assertTrue(snap["playing"])
+        self.assertFalse(snap["ducked"])
 
     def test_seek_while_ducked_keeps_duck(self):
         player, _ = make_player(self)
@@ -187,11 +192,12 @@ class MusicPlayerTests(unittest.TestCase):
         player.handle("select", first["id"])
         player.handle("duck")
         snap = player.handle("seek", value=7)
-        self.assertTrue(snap["paused"])
+        self.assertTrue(snap["playing"])           # still playing, dipped
         self.assertTrue(snap["ducked"])
+        self.assertGreaterEqual(snap["elapsed_s"], 6.5)
         snap = player.handle("unduck")
         self.assertTrue(snap["playing"])
-        self.assertGreaterEqual(snap["elapsed_s"], 6.5)
+        self.assertFalse(snap["ducked"])
 
     def test_resume_state_after_restart(self):
         player, _ = make_player(self)

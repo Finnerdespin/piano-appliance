@@ -21,6 +21,7 @@ MUSIC_DIR = os.path.expanduser("~/.local/share/piano/music")
 STATE_PATH = os.path.expanduser("~/.local/share/piano/music_state.json")
 SCAN_ROOTS = ("/media", "/run/media", "/mnt")
 MAX_UPLOAD = 200 * 1024 * 1024
+DUCK_FACTOR = 0.3             # music volume fraction while an SFX plays
 
 
 def _run(cmd, timeout=10):
@@ -289,7 +290,7 @@ class MusicPlayer:
             return
         elapsed = self._elapsed_locked()
         was_paused = self._paused
-        was_ducked = bool(self._ducked) and was_paused
+        was_ducked = bool(self._ducked)
         self._stop_locked()
         self._spawn_locked(cur["path"], start_sec=elapsed)
         if was_paused:
@@ -300,6 +301,9 @@ class MusicPlayer:
                 self._ducked = was_ducked
             except (OSError, AttributeError):
                 pass
+        elif was_ducked and self._proc is not None:
+            self._ducked = True
+            self._apply_sink_volume_locked()
 
     def _seek_locked(self, value):
         """Seek within the current track. value is seconds (number) or
@@ -338,7 +342,7 @@ class MusicPlayer:
         proc = self._proc
         alive = proc is not None and proc.poll() is None
         was_paused = bool(self._paused) if alive else False
-        was_ducked = bool(self._ducked) and was_paused
+        was_ducked = bool(self._ducked)
         # restarting ffplay is the reliable way to seek
         self._stop_locked()
         self._spawn_locked(cur["path"], start_sec=target)
@@ -351,6 +355,9 @@ class MusicPlayer:
             except (OSError, AttributeError):
                 self._paused = False
                 self._paused_since = None
+        if was_ducked and self._proc is not None and not self._paused:
+            self._ducked = True
+            self._apply_sink_volume_locked()
 
     def _state_payload_locked(self):
         cur = self._current_locked()
@@ -440,6 +447,11 @@ class MusicPlayer:
                 self._started_at = None
                 self._paused_since = None
 
+    def _effective_volume_locked(self):
+        if self._ducked:
+            return max(0, min(100, round(self._volume * DUCK_FACTOR)))
+        return self._volume
+
     def _apply_sink_volume_locked(self):
         """Set the ffplay stream volume live via pactl; True on success."""
         rc, out, _ = _run(["pactl", "-f", "json", "list", "sink-inputs"], timeout=3)
@@ -460,7 +472,7 @@ class MusicPlayer:
                     return False
                 rc2, _, _ = _run(
                     ["pactl", "set-sink-input-volume", str(idx),
-                     f"{self._volume}%"], timeout=3)
+                     f"{self._effective_volume_locked()}%"], timeout=3)
                 return rc2 == 0
         return False
 
@@ -548,7 +560,7 @@ class MusicPlayer:
             "current": self._index if cur else -1,
             "playing": playing,
             "paused": paused,
-            "ducked": bool(self._ducked and paused),
+            "ducked": bool(self._ducked and proc_alive),
             "source": cur["source"] if cur else None,
             "name": cur["name"] if cur else None,
             "shuffle": self._shuffle,
@@ -776,6 +788,7 @@ class MusicPlayer:
             self._paused_since = None
             self._paused = False
             self._ducked = False
+            self._apply_sink_volume_locked()
         else:
             try:
                 os.kill(proc.pid, signal.SIGSTOP)
@@ -789,45 +802,32 @@ class MusicPlayer:
             self._ducked = False
 
     def _duck_locked(self):
-        """Pause playback for an SFX (auto-resumed by _unduck_locked).
+        """Dip the music volume while an SFX plays (never pauses it).
 
-        Only pauses when actually playing; a user-paused player is left
-        alone and _unduck_locked will not resume it.
+        Only applies while actually playing; a user-paused player is
+        left alone and _unduck_locked will not touch it.  Best effort:
+        if the live sink volume cannot be set, the music simply stays
+        at full volume underneath the sample.
         """
-        if self._ducked and self._paused:
-            return                       # already ducked: keep ownership
-        self._ducked = False
+        if self._ducked:
+            return                           # already dipped: keep it
         proc = self._proc
         if proc is None or self._paused or proc.poll() is not None:
             return
-        try:
-            os.kill(proc.pid, signal.SIGSTOP)
-        except OSError:
-            return
-        self._paused_since = time.monotonic()
-        self._paused = True
         self._ducked = True
+        self._apply_sink_volume_locked()
 
     def _unduck_locked(self):
-        """Resume after an SFX, but only if _duck_locked paused us and
-        nobody has taken manual control since."""
+        """Restore full music volume after an SFX, but only if
+        _duck_locked dipped it and nobody has taken manual control
+        since."""
         if not self._ducked:
             return
         self._ducked = False
         proc = self._proc
-        if proc is None or not self._paused:
+        if proc is None or proc.poll() is not None:
             return
-        try:
-            os.kill(proc.pid, signal.SIGCONT)
-        except OSError:
-            self._proc = None
-            self._paused = False
-            self._paused_since = None
-            return
-        if self._paused_since is not None and self._started_at is not None:
-            self._started_at += time.monotonic() - self._paused_since
-        self._paused_since = None
-        self._paused = False
+        self._apply_sink_volume_locked()
 
     def _find_locked(self, track_id):
         try:

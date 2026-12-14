@@ -236,9 +236,10 @@ Short samples in `~/.local/share/piano/sfx/` (`locked.mp3/.wav`,
 Pi's audio output **even while locked**: a click for any key press, the
 locked/unlocked sounds on PIN transitions (including auto-lock), and the
 wrong-code sound when a full-length PIN attempt while locked is wrong.
-While an SFX plays, the music is ducked (paused) and resumes afterwards
-unless it was already user-paused — manual play/pause/seek takes over
-from the duck, so a late unduck never resurrects a user pause. Playback
+While an SFX plays, the music volume is dipped to 30% (it keeps
+playing, never pauses) and restored afterwards, unless it was already
+user-paused — manual play/pause/seek takes over from the dip, so a late
+unduck never resurrects a user pause. Playback
 runs on one worker thread with priorities (error/lock/unlock sounds
 interrupt queued clicks instead of being swallowed by them during fast
 PIN entry), rapid clicks coalesce, and a burst ducks the music only
