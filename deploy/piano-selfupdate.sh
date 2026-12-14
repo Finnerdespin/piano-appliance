@@ -109,8 +109,7 @@ log "pulled $(git rev-parse --short HEAD): $(git log -1 --format=%s)"
 # Compile BEFORE installing anything.
 run_app python3 -m py_compile \
   piano.py piano-web.py piano-pad.py music_player.py \
-  pad_config.py sayo_lights.py a49_font.py a49_display.py piano-bt.py \
-  hue_piano.py
+  pad_config.py sayo_lights.py a49_font.py a49_display.py piano-bt.py
 log "compile ok"
 
 # Scripts.
@@ -123,7 +122,6 @@ install -o "$APP_USER" -g "$APP_USER" -m 644 pad_config.py   "$BIN_DIR/pad_confi
 install -o "$APP_USER" -g "$APP_USER" -m 644 sayo_lights.py  "$BIN_DIR/sayo_lights.py"
 install -o "$APP_USER" -g "$APP_USER" -m 644 a49_font.py     "$BIN_DIR/a49_font.py"
 install -o "$APP_USER" -g "$APP_USER" -m 644 piano-bt.py     "$BIN_DIR/piano-bt.py"
-install -o "$APP_USER" -g "$APP_USER" -m 755 hue_piano.py    "$BIN_DIR/hue_piano.py"
 
 # Built phone app, served by the panel at /app/piano.apk (WiFi install).
 if [[ -f android/piano.apk ]]; then
@@ -134,17 +132,11 @@ fi
 
 # User units.
 mkdir -p "$USER_UNITS"
-for unit in piano piano-pad piano-display hue-piano; do
+for unit in piano piano-pad piano-display; do
   sed -e "s#/home/finn#$APP_HOME#g" "deploy/$unit.service" \
     > "$USER_UNITS/$unit.service"
   chown "$APP_USER:$APP_USER" "$USER_UNITS/$unit.service"
 done
-# Zigbee2MQTT unit only exists once hue-piano-install.sh has set it up.
-if [[ -d "$APP_HOME/.local/share/zigbee2mqtt" ]]; then
-  sed -e "s#/home/finn#$APP_HOME#g" "deploy/zigbee2mqtt.service" \
-    > "$USER_UNITS/zigbee2mqtt.service"
-  chown "$APP_USER:$APP_USER" "$USER_UNITS/zigbee2mqtt.service"
-fi
 
 # System web unit + udev rules + this helper + sudoers (root-only parts).
 sed -e "s#User=finn#User=$APP_USER#" \
@@ -183,8 +175,6 @@ log "restarting services"
 systemctl restart piano-web.service piano-bt.service
 runuser -u "$APP_USER" -- env XDG_RUNTIME_DIR="/run/user/$APP_UID" \
   systemctl --user restart piano.service piano-pad.service piano-display.service
-runuser -u "$APP_USER" -- env XDG_RUNTIME_DIR="/run/user/$APP_UID" \
-  systemctl --user try-restart hue-piano.service zigbee2mqtt.service || true
 
 chown "$APP_USER:$APP_USER" "$LOG" || true
 log "self-update complete"

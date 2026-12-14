@@ -438,53 +438,6 @@ def api_power(body=None):
     return {"ok": True, "power": target}
 
 
-def api_hue_action(handler, body):
-    """Local (loopback-only) actions from hue_piano.py.
-
-    "off" stops music playback and the synth service with the same
-    controlled stops the panel power toggle uses; it never starts
-    anything, so music can be started again right away.  "brighter" /
-    "dimmer" nudge the music volume.  Other events are log-only acks.
-    """
-    global _power_was_playing
-    body = body or {}
-    event = str(body.get("event", "")).strip().lower()
-    if event == "off":
-        snap = _player_snapshot()
-        result = {"ok": True, "event": "off",
-                  "was_playing": bool(snap.get("playing")),
-                  "was_paused": bool(snap.get("paused")),
-                  "music_stopped": False, "synth_stopped": False}
-        if body.get("stop_music", True):
-            try:
-                _player.handle("stop")
-                result["music_stopped"] = True
-            except Exception as exc:  # noqa: BLE001 - music is best effort
-                result["music_error"] = str(exc)
-        if body.get("stop_synth", True):
-            rc, _out, _err = userctl("stop", SERVICE)
-            result["synth_stopped"] = rc == 0
-            if rc == 0:
-                _power_was_playing = False
-                cfg = load_config()
-                cfg["power"] = "off"
-                save_config(cfg)
-        return result
-    if event in ("brighter", "dimmer"):
-        snap = _player_snapshot()
-        current = int(snap.get("volume", 100) or 100)
-        delta = 5 if event == "brighter" else -5
-        new_volume = max(0, min(100, current + delta))
-        result = _player.handle("volume", value=new_volume)
-        cfg = load_config()
-        cfg["music_volume"] = result.get("volume", new_volume)
-        save_config(cfg)
-        return {"ok": True, "event": event, "volume": cfg["music_volume"]}
-    if event in ("on", "hue"):
-        return {"ok": True, "event": event, "action": "log-only"}
-    raise ValueError('event must be "off", "on", "brighter", "dimmer" or "hue"')
-
-
 def _set_fluidsynth_volume(pct):
     """Set only FluidSynth's own stream volume (music stream unaffected).
 
@@ -1159,20 +1112,6 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not found"}, 404)
 
     def do_POST(self):
-        if self.path == "/api/hue-action":
-            # Loopback-only Hue remote endpoint (see hue_piano.py): no PIN,
-            # because only local processes can reach it, and the panel PIN
-            # must not be needed by a local daemon.
-            if self.client_address[0] not in ("127.0.0.1", "::1"):
-                self._json({"error": "forbidden"}, 403)
-                return
-            try:
-                self._json(api_hue_action(self, self._body()))
-            except ValueError as exc:
-                self._json({"error": str(exc)}, 400)
-            except Exception as exc:  # noqa: BLE001
-                self._json({"error": str(exc)}, 500)
-            return
         if not require_pin(self):
             return
         try:
