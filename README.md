@@ -327,9 +327,10 @@ devices and explains the pad's key 23.
 
 Build it with `android/build.sh` (needs JDK, Android SDK platform 34 and
 build-tools; outputs `android/build/piano.apk`), then
-`adb install -r android/build/piano.apk`. The signing key
-`android/debug.keystore` is gitignored: keep it around so upgrades install
-over the previous version.
+`adb install -r android/build/piano.apk`. The signing key is created on
+first build at `~/.config/piano/android-debug.keystore` (override with
+`PIANO_ANDROID_KEYSTORE`, not in the repo): keep it around so upgrades
+install over the previous version instead of requiring an uninstall.
 
 ### Music transport
 

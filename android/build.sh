@@ -28,7 +28,10 @@ mkdir -p "$BUILD/dex"
 
 "$BT/zipalign" -p -f 4 "$BUILD/unsigned.apk" "$BUILD/aligned.apk"
 
-KEYSTORE="debug.keystore"
+# Signing key lives outside the repo and outside /tmp so app upgrades keep
+# installing over the previous version (a new key would force an uninstall).
+KEYSTORE="${PIANO_ANDROID_KEYSTORE:-$HOME/.config/piano/android-debug.keystore}"
+mkdir -p "$(dirname "$KEYSTORE")"
 if [[ ! -f "$KEYSTORE" ]]; then
   keytool -genkeypair -keystore "$KEYSTORE" -alias androiddebugkey \
     -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US" \
