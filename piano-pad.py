@@ -482,6 +482,68 @@ def toggle_bluetooth_flag():
         return False
 
 
+SFX_DIR = os.environ.get(
+    "PIANO_SFX_DIR", os.path.expanduser("~/.local/share/piano/sfx"))
+_SFX_LOCK = threading.Lock()
+_SFX_EXTS = (".mp3", ".wav")
+_SFX_MISSING_LOGGED = set()
+
+
+def find_sfx(event):
+    """Path of the sample for an event ('locked', 'button', ...), or None."""
+    names = [event]
+    if event == "button":
+        names.append("button_click")
+    for name in names:
+        for ext in _SFX_EXTS:
+            path = os.path.join(SFX_DIR, name + ext)
+            if os.path.isfile(path):
+                return path
+    return None
+
+
+def play_sfx(event):
+    """Play an SFX sample, ducking (pausing) the music around it.
+
+    Runs detached on a thread; overlapping requests are skipped.  Missing
+    files are logged once per event and otherwise harmless.
+    """
+    if not _SFX_LOCK.acquire(blocking=False):
+        return False
+
+    def work():
+        try:
+            path = find_sfx(event)
+            if path is None:
+                if event not in _SFX_MISSING_LOGGED:
+                    _SFX_MISSING_LOGGED.add(event)
+                    log(f"sfx: no sample for '{event}' in {SFX_DIR}")
+                return
+            try:
+                api("/api/music", {"action": "duck"})
+            except Exception:                    # noqa: BLE001 - music optional
+                pass
+            try:
+                subprocess.run(
+                    ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error",
+                     path],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=20)
+                log(f"sfx: {event} ({os.path.basename(path)})")
+            except (OSError, subprocess.SubprocessError) as exc:
+                log(f"sfx: {event} failed ({exc})")
+            finally:
+                try:
+                    api("/api/music", {"action": "unduck"})
+                except Exception:                # noqa: BLE001
+                    pass
+        finally:
+            _SFX_LOCK.release()
+
+    threading.Thread(target=work, daemon=True).start()
+    return True
+
+
 def execute_factory_reset():
     """POST the factory reset.  Only called after PIN re-entry confirmation."""
     try:
@@ -643,6 +705,7 @@ def daemon():
     code = load_code()
     locked = True
     entered = ""
+    code_attempt = ""           # locked PIN submission tracking (wrong-code SFX)
 
     # Appliance power (position 24 / Enter): while off, lights stay black
     # and every other keymap action is ignored.  Tracked locally from the
@@ -774,10 +837,12 @@ def daemon():
         if idle_timer.expired(now, locked):
             locked = True
             entered = ""
+            code_attempt = ""
             reset_gate.cancel()
             write_pad_status(True)
             schedule_lights(True, "auto-locked after 15s idle")
             log(f"auto-locked after {AUTOLOCK_SECONDS:g}s idle")
+            play_sfx("locked")
         if now - last_scan >= 5.0:
             last_scan = now
             present = set()
@@ -853,9 +918,11 @@ def daemon():
                     log(f"key {key} (unmapped)")
 
             if key in DIGIT_KEYS:
-                entered = (entered + DIGIT_KEYS[key])[-len(code):]
+                digit = DIGIT_KEYS[key]
+                entered = (entered + digit)[-len(code):]
                 if entered == code:
                     entered = ""
+                    code_attempt = ""
                     if reset_gate.confirm(time.monotonic()):
                         # PIN re-entry after pressing reset: execute, don't lock
                         if not execute_factory_reset():
@@ -868,9 +935,26 @@ def daemon():
                         write_pad_status(locked)
                         schedule_lights(locked,
                                         "unlocked" if not locked else "locked")
+                        play_sfx("unlocked" if not locked else "locked")
+                elif locked:
+                    # PIN submission while locked: a full-length wrong
+                    # attempt plays the wrong-code sound instead of a click.
+                    code_attempt += digit
+                    if len(code_attempt) >= len(code):
+                        code_attempt = ""
+                        play_sfx("wrong_code")
+                    else:
+                        play_sfx("button")
+                else:
+                    play_sfx("button")
                 continue
 
             act = keymap.get(key)
+            if act != "power_toggle":
+                # Every other key press clicks, even locked/ignored ones.
+                # The Enter/power key clicks after its toggle instead (see
+                # below) so the SFX duck cannot race the power-off pause.
+                play_sfx("button")
             if not act:
                 continue
             if act == "power_toggle":
@@ -885,6 +969,7 @@ def daemon():
                 threading.Thread(target=try_wifi_connect, daemon=True).start()
                 if not power_toggle_allowed(locked, power_off):
                     log("power off ignored while locked (unlock with PIN first)")
+                    play_sfx("button")
                     continue
                 try:
                     result = api("/api/power", {"action": "toggle"})
@@ -905,6 +990,7 @@ def daemon():
                     log(f"power_toggle: unexpected response {result!r}")
                 schedule_lights(locked,
                                 "power off" if power_off else "power on")
+                play_sfx("button")
                 if was_off and not power_off:
                     # Waking up also checks git for updates and applies
                     # them itself — no SSH needed from another machine.

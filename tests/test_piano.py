@@ -145,6 +145,54 @@ class MusicPlayerTests(unittest.TestCase):
         self.assertFalse(snap["playing"])
         self.assertGreaterEqual(snap["elapsed_s"], 6.5)
 
+    def test_duck_pauses_and_unduck_resumes(self):
+        player, _ = make_player(self)
+        first = player.snapshot()["tracks"][0]
+        snap = player.handle("select", first["id"])
+        self.assertTrue(snap["playing"])
+        snap = player.handle("duck")
+        self.assertTrue(snap["paused"])
+        self.assertTrue(snap["ducked"])
+        self.assertFalse(snap["playing"])
+        snap = player.handle("duck")               # duplicate duck keeps it
+        self.assertTrue(snap["ducked"])
+        snap = player.handle("unduck")
+        self.assertTrue(snap["playing"])
+        self.assertFalse(snap["ducked"])
+        # user-paused player must not be resumed by unduck
+        player.handle("play")                      # pause (user)
+        snap = player.handle("duck")
+        self.assertTrue(snap["paused"])
+        self.assertFalse(snap["ducked"])
+        snap = player.handle("unduck")
+        self.assertTrue(snap["paused"])
+        self.assertFalse(snap["playing"])
+
+    def test_manual_toggle_cancels_duck_ownership(self):
+        player, _ = make_player(self)
+        first = player.snapshot()["tracks"][0]
+        player.handle("select", first["id"])
+        player.handle("duck")                      # SFX pause
+        snap = player.handle("play")               # manual resume wins
+        self.assertTrue(snap["playing"])
+        self.assertFalse(snap["ducked"])
+        player.handle("play")                      # user pauses again
+        snap = player.handle("unduck")             # stale unduck: no-op
+        self.assertTrue(snap["paused"])
+        self.assertFalse(snap["playing"])
+
+    def test_seek_while_ducked_keeps_duck(self):
+        player, _ = make_player(self)
+        first = player.snapshot()["tracks"][0]
+        player.handle("select", first["id"])
+        player.handle("duck")
+        snap = player.handle("seek", value=7)
+        self.assertTrue(snap["paused"])
+        self.assertTrue(snap["ducked"])
+        snap = player.handle("unduck")
+        self.assertTrue(snap["playing"])
+        self.assertGreaterEqual(snap["elapsed_s"], 6.5)
+
     def test_resume_state_after_restart(self):
         player, _ = make_player(self)
         tracks = player.snapshot()["tracks"]
@@ -788,6 +836,20 @@ class ResetGateTests(unittest.TestCase):
         finally:
             self.pad.api = old_api
         self.assertEqual(calls, [("/api/music", {"action": "shuffle"})])
+
+    def test_find_sfx_prefers_mp3_and_button_click_alias(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        old_dir = self.pad.SFX_DIR
+        self.pad.SFX_DIR = tmp.name
+        self.addCleanup(setattr, self.pad, "SFX_DIR", old_dir)
+        self.assertIsNone(self.pad.find_sfx("locked"))
+        open(os.path.join(tmp.name, "locked.wav"), "wb").close()
+        self.assertTrue(self.pad.find_sfx("locked").endswith("locked.wav"))
+        open(os.path.join(tmp.name, "locked.mp3"), "wb").close()
+        self.assertTrue(self.pad.find_sfx("locked").endswith("locked.mp3"))
+        open(os.path.join(tmp.name, "button_click.mp3"), "wb").close()
+        self.assertTrue(self.pad.find_sfx("button").endswith("button_click.mp3"))
 
     def test_wifi_choice_logic(self):
         choose = self.pad.choose_wifi_command
