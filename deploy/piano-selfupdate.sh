@@ -51,8 +51,16 @@ log "self-update started (user=$APP_USER, repo=$REPO)"
 # simply fails here and the git fetch below will fail the same way it
 # would have anyway.  Runs BEFORE the fetch so a freshly joined network
 # is usable for the update.
+#
+# If the Pi is already online (DNS resolves), do NOT touch WiFi at all:
+# rejoining can drop a working connection, and nmcli's active-SSID
+# listing is unreliable from this transient unit.
 WIFI_SSID="${PIANO_WIFI_SSID:-Hackernet}"
-if command -v nmcli >/dev/null 2>&1; then
+git config --global --add safe.directory "$REPO" 2>/dev/null || true
+runuser -u "$APP_USER" -- git config --global --add safe.directory "$REPO" 2>/dev/null || true
+if getent hosts github.com >/dev/null 2>&1; then
+  log "wifi: already online; skipping $WIFI_SSID join"
+elif command -v nmcli >/dev/null 2>&1; then
   ACTIVE_SSID="$(nmcli -t -f ACTIVE,SSID dev wifi 2>/dev/null | awk -F: '$1=="yes"{print $2; exit}')"
   if [[ "$ACTIVE_SSID" == "$WIFI_SSID" ]]; then
     log "wifi: already connected to $WIFI_SSID"
