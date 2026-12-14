@@ -40,5 +40,7 @@ fi
 "$BT/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android \
   --key-pass pass:android --out "$BUILD/piano.apk" "$BUILD/aligned.apk"
 "$BT/apksigner" verify "$BUILD/piano.apk"
-echo "built $BUILD/piano.apk"
+# tracked copy: piano-selfupdate installs it so the panel can serve it
+cp "$BUILD/piano.apk" piano.apk
+echo "built $BUILD/piano.apk (copied to android/piano.apk)"
 ls -lh "$BUILD/piano.apk"

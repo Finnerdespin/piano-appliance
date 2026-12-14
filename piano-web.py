@@ -85,6 +85,10 @@ WIFI_HOTSPOT_ID = "PianoHotspot"
 WIFI_HOTSPOT_ADDR = "10.42.0.1"
 PAD_BT_FLAG_PATH = os.path.expanduser(
     "~/.config/piano-pad/bt-enabled")
+# Built phone app, installed by piano-selfupdate; served by the panel so
+# the phone can install/update it over WiFi (no USB cable).
+APP_APK_PATH = os.environ.get(
+    "PIANO_APP_APK", os.path.expanduser("~/.local/share/piano/piano.apk"))
 
 
 def _spawn_detached(path):
@@ -238,6 +242,42 @@ def alsa_ports():
     return out if rc == 0 else ""
 
 
+def _app_apk_size():
+    try:
+        return os.path.getsize(APP_APK_PATH)
+    except OSError:
+        return 0
+
+
+def api_app_download(handler):
+    """Serve the built phone app so it can be installed over WiFi."""
+    if not os.path.isfile(APP_APK_PATH):
+        handler._json({"error": "app not installed; run a self-update"}, 404)
+        return
+    try:
+        fh = open(APP_APK_PATH, "rb")
+    except OSError:
+        handler._json({"error": "app not readable"}, 500)
+        return
+    handler.send_response(200)
+    handler.send_header("Content-Type",
+                        "application/vnd.android.package-archive")
+    handler.send_header("Content-Length", str(os.path.getsize(APP_APK_PATH)))
+    handler.send_header("Content-Disposition",
+                        'attachment; filename="piano.apk"')
+    handler.send_header("Cache-Control", "no-store")
+    handler.end_headers()
+    try:
+        with fh:
+            while True:
+                chunk = fh.read(256 * 1024)
+                if not chunk:
+                    break
+                handler.wfile.write(chunk)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+
+
 def status():
     cfg = load_config()
     rc, out, _ = userctl("is-active", SERVICE)
@@ -275,6 +315,7 @@ def status():
         "soundfont_name": os.path.basename(cfg.get("soundfont", "")) or "?",
         "wifi_hotspot": _wifi_hotspot_active(),
         "bluetooth": _bluetooth_enabled(),
+        "app_apk_size": _app_apk_size(),
         "log": log,
     }
 
@@ -1062,6 +1103,8 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/api/backup"):
             if require_pin(self):
                 api_backup(self)
+        elif self.path == "/app/piano.apk":
+            api_app_download(self)
         elif self.path == "/favicon.ico":
             self.send_response(204)
             self.end_headers()
@@ -1386,6 +1429,12 @@ PAGE = r"""<!doctype html>
       <button onclick="toggleWifi()">WiFi hotspot</button>
       <span class="hint" style="margin:0">Stops/starts the piano (and pauses/resumes music); the Pi and panel stay up. The pad Enter key does the same.</span>
     </div>
+    <div class="row" style="margin-top:12px">
+      <label class="hint" style="margin:0">Phone app</label>
+      <button id="app-download" onclick="location.href='/app/piano.apk'">Download APK</button>
+      <span class="hint" id="app-apk-hint" style="margin:0"></span>
+    </div>
+    <div class="hint">Open this panel on the phone, download the APK and tap it to install (allow Chrome to install unknown apps once). Updates install over the previous version; Android asks to uninstall first only if the signing key changed.</div>
   </div>
 
   <div class="card" style="margin-top:16px">
@@ -1484,6 +1533,14 @@ async function refreshAll() {
     const sinkOk = s.sink && s.sink.includes('mailbox') && !s.mute;
     dot($('d-sink'), sinkOk ? 'ok' : 'warn');
     $('t-sink').textContent = sinkOk ? 'output: headphones' : 'output: ' + (s.sink || '?');
+
+    const apkSize = Number(s.app_apk_size || 0);
+    const apkBtn = $('app-download');
+    if (apkBtn) apkBtn.disabled = !apkSize;
+    const apkHint = $('app-apk-hint');
+    if (apkHint) apkHint.textContent = apkSize
+      ? Math.max(1, Math.round(apkSize / 1024)) + ' KB · installs over WiFi'
+      : 'not on the Pi yet (run a self-update)';
 
     $('sf-current').textContent = 'Soundfont: ' + s.soundfont_name;
     $('gain').value = s.config.gain;

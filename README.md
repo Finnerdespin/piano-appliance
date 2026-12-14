@@ -121,6 +121,7 @@ upload and download.
 | `POST /api/music/upload` | Audio upload (raw body + `X-Filename`, max 200 MB). |
 | `GET /api/health` | Service states, pad connection, disk/CPU temp, track count, uptime. |
 | `GET /api/backup` | Configuration backup ZIP (config, keymap, lights, track list — PINs excluded). |
+| `GET /app/piano.apk` | The built phone app, for a cable-free install/update from the phone's browser. |
 | `POST /api/web-pin` | `{"pin": "1234"}` to set the optional panel PIN, or `{"reset": true}` to disable it. |
 | `GET /api/pad` | Numpad positions, action list, current key map, whether a custom PIN is set. |
 | `POST /api/pad/keymap` | `{"keymap": {...}}` to save bindings, or `{"reset": true}` for defaults. Restarts the pad daemon. |
@@ -326,9 +327,20 @@ The header pill connects or disconnects; the connect screen lists paired
 devices and explains the pad's key 23.
 
 Build it with `android/build.sh` (needs JDK, Android SDK platform 34 and
-build-tools; outputs `android/build/piano.apk`), then
-`adb install -r android/build/piano.apk`. The signing key is created on
-first build at `~/.config/piano/android-debug.keystore` (override with
+build-tools; outputs `android/build/piano.apk` and a tracked copy at
+`android/piano.apk`), then install it either way:
+
+- **Over WiFi, no cable:** self-update installs the tracked APK to
+  `~/.local/share/piano/piano.apk` and the panel serves it at
+  `/app/piano.apk` (*System → Phone app → Download APK*). Open the panel on
+  the phone, download, tap the file, allow Chrome to install unknown apps
+  once. This is the normal update path after the first install.
+- **Over adb:** `adb install -r android/build/piano.apk`, or wirelessly with
+  Android's *Developer options → Wireless debugging* (pair once with
+  `adb pair <ip>:<port> <code>`, then `adb connect <ip>:<port>`).
+
+The signing key is created on first build at
+`~/.config/piano/android-debug.keystore` (override with
 `PIANO_ANDROID_KEYSTORE`, not in the repo): keep it around so upgrades
 install over the previous version instead of requiring an uninstall.
 

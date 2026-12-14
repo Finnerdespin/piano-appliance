@@ -115,6 +115,13 @@ install -o "$APP_USER" -g "$APP_USER" -m 644 sayo_lights.py  "$BIN_DIR/sayo_ligh
 install -o "$APP_USER" -g "$APP_USER" -m 644 a49_font.py     "$BIN_DIR/a49_font.py"
 install -o "$APP_USER" -g "$APP_USER" -m 644 piano-bt.py     "$BIN_DIR/piano-bt.py"
 
+# Built phone app, served by the panel at /app/piano.apk (WiFi install).
+if [[ -f android/piano.apk ]]; then
+  install -d -o "$APP_USER" -g "$APP_USER" -m 755 "$APP_HOME/.local/share/piano"
+  install -o "$APP_USER" -g "$APP_USER" -m 644 android/piano.apk \
+    "$APP_HOME/.local/share/piano/piano.apk"
+fi
+
 # User units.
 mkdir -p "$USER_UNITS"
 for unit in piano piano-pad piano-display; do
