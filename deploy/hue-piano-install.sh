@@ -10,6 +10,10 @@
 # Run on the Pi as the finn user, from the repo root:
 #   bash deploy/hue-piano-install.sh
 set -euo pipefail
+if [[ $EUID -eq 0 ]]; then
+  echo "Run this as the finn user, NOT with sudo (it calls sudo itself)." >&2
+  exit 1
+fi
 cd "$(dirname "$0")/.."
 
 APP_HOME="$HOME"
@@ -48,7 +52,9 @@ if [[ ! -d "$Z2M_DIR/.git" ]]; then
   git clone --branch "$Z2M_VERSION" --depth 1 \
     https://github.com/Koenkk/zigbee2mqtt.git "$Z2M_DIR"
 fi
-(cd "$Z2M_DIR" && npm ci --omit=dev)
+corepack enable
+corepack prepare pnpm@11.26.0 --activate
+(cd "$Z2M_DIR" && pnpm install --frozen-lockfile)
 
 SERIAL_PORT="$(ls /dev/serial/by-id/*SONOFF* 2>/dev/null | head -1 || true)"
 if [[ -z "$SERIAL_PORT" ]]; then
@@ -57,8 +63,9 @@ if [[ -z "$SERIAL_PORT" ]]; then
 fi
 echo "==> dongle: $SERIAL_PORT"
 
-if [[ ! -f "$Z2M_DIR/configuration.yaml" ]]; then
-  cat > "$Z2M_DIR/configuration.yaml" <<EOF
+mkdir -p "$Z2M_DIR/data"
+if [[ ! -f "$Z2M_DIR/data/configuration.yaml" ]]; then
+  cat > "$Z2M_DIR/data/configuration.yaml" <<EOF
 homeassistant: false
 permit_join: false
 mqtt:
@@ -74,7 +81,7 @@ frontend:
 advanced:
   log_level: info
 EOF
-  echo "wrote $Z2M_DIR/configuration.yaml"
+  echo "wrote $Z2M_DIR/data/configuration.yaml"
 fi
 
 # The serial device must be readable by the user services.
