@@ -21,7 +21,7 @@ MUSIC_DIR = os.path.expanduser("~/.local/share/piano/music")
 STATE_PATH = os.path.expanduser("~/.local/share/piano/music_state.json")
 SCAN_ROOTS = ("/media", "/run/media", "/mnt")
 MAX_UPLOAD = 200 * 1024 * 1024
-DUCK_FACTOR = 0.3             # music volume fraction while an SFX plays
+DUCK_FACTOR = 0.7             # music volume fraction while an SFX plays
 
 
 def _run(cmd, timeout=10):
