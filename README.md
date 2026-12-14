@@ -238,9 +238,13 @@ locked/unlocked sounds on PIN transitions (including auto-lock), and the
 wrong-code sound when a full-length PIN attempt while locked is wrong.
 While an SFX plays, the music is ducked (paused) and resumes afterwards
 unless it was already user-paused — manual play/pause/seek takes over
-from the duck, so a late unduck never resurrects a user pause. SFX
-playback is best-effort: missing files are logged once per event
-(`sfx: no sample for …`) and otherwise harmless.
+from the duck, so a late unduck never resurrects a user pause. Playback
+runs on one worker thread with priorities (error/lock/unlock sounds
+interrupt queued clicks instead of being swallowed by them during fast
+PIN entry), rapid clicks coalesce, and a burst ducks the music only
+once. WAV samples play via `paplay` (fast startup), other formats via
+`ffplay`. SFX playback is best-effort: missing files are logged once
+per event (`sfx: no sample for …`) and otherwise harmless.
 
 The pad also **auto-locks after 15 seconds** without any key press or
 release (`PIANO_PAD_AUTOLOCK_SECONDS` overrides the window). Auto-lock

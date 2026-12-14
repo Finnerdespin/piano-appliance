@@ -14,6 +14,7 @@ import json
 import os
 import re
 import select
+import shutil
 import struct
 import subprocess
 import sys
@@ -225,7 +226,7 @@ def _web_pin():
         return ""
 
 
-def api(path, payload=None, method=None):
+def api(path, payload=None, method=None, timeout=4):
     url = PIANO_URL.rstrip("/") + path
     data = None
     headers = {}
@@ -237,7 +238,7 @@ def api(path, payload=None, method=None):
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers,
                                  method=method or ("POST" if data else "GET"))
-    with urllib.request.urlopen(req, timeout=4) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read() or b"{}")
 
 
@@ -484,9 +485,16 @@ def toggle_bluetooth_flag():
 
 SFX_DIR = os.environ.get(
     "PIANO_SFX_DIR", os.path.expanduser("~/.local/share/piano/sfx"))
-_SFX_LOCK = threading.Lock()
 _SFX_EXTS = (".mp3", ".wav")
 _SFX_MISSING_LOGGED = set()
+# Transition/error sounds outrank clicks: a click still playing must
+# never swallow an unlock/lock/wrong-code event (fast PIN typing).
+_SFX_PRIORITY = {"button": 0, "locked": 1, "unlocked": 1, "wrong_code": 2}
+_sfx_cond = threading.Condition()
+_sfx_pending = None
+_sfx_current = None
+_sfx_proc = None
+_sfx_thread = None
 
 
 def find_sfx(event):
@@ -502,45 +510,129 @@ def find_sfx(event):
     return None
 
 
-def play_sfx(event):
-    """Play an SFX sample, ducking (pausing) the music around it.
+def _sfx_command(path):
+    """Playback command for a sample: paplay for WAV (much faster startup
+    than ffplay on the Pi), ffplay for everything else."""
+    if path.lower().endswith(".wav") and shutil.which("paplay"):
+        return ["paplay", path]
+    return ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error", path]
 
-    Runs detached on a thread; overlapping requests are skipped.  Missing
-    files are logged once per event and otherwise harmless.
-    """
-    if not _SFX_LOCK.acquire(blocking=False):
-        return False
 
-    def work():
+def _play_sfx_file(path, event=None):
+    """Play one sample to completion (or until a higher-priority event
+    interrupts it).  Returns the player exit code."""
+    global _sfx_proc
+    proc = subprocess.Popen(_sfx_command(path),
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    with _sfx_cond:
+        _sfx_proc = proc
+        pending_prio = _SFX_PRIORITY.get(_sfx_pending, -1) if _sfx_pending else -1
+        if pending_prio > _SFX_PRIORITY.get(event, 0):
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    try:
+        return proc.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return proc.wait()
+    finally:
+        with _sfx_cond:
+            if _sfx_proc is proc:
+                _sfx_proc = None
+
+
+def _sfx_worker():
+    """Single SFX playback thread: plays queued events in priority order,
+    ducking the music once per burst (rapid presses stay ducked instead
+    of stuttering pause/resume per click)."""
+    global _sfx_pending, _sfx_current
+    ducked = False
+    while True:
+        with _sfx_cond:
+            while _sfx_pending is None:
+                _sfx_cond.wait()
+            event = _sfx_pending
+            _sfx_pending = None
+            _sfx_current = event
         try:
             path = find_sfx(event)
             if path is None:
                 if event not in _SFX_MISSING_LOGGED:
                     _SFX_MISSING_LOGGED.add(event)
                     log(f"sfx: no sample for '{event}' in {SFX_DIR}")
-                return
-            try:
-                api("/api/music", {"action": "duck"})
-            except Exception:                    # noqa: BLE001 - music optional
-                pass
-            try:
-                subprocess.run(
-                    ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error",
-                     path],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    timeout=20)
-                log(f"sfx: {event} ({os.path.basename(path)})")
-            except (OSError, subprocess.SubprocessError) as exc:
-                log(f"sfx: {event} failed ({exc})")
-            finally:
+            else:
+                if not ducked:
+                    try:
+                        api("/api/music", {"action": "duck"}, timeout=1.5)
+                    except Exception:            # noqa: BLE001 - music optional
+                        pass
+                    ducked = True
                 try:
-                    api("/api/music", {"action": "unduck"})
-                except Exception:                # noqa: BLE001
-                    pass
+                    rc = _play_sfx_file(path, event)
+                    if rc == 0:
+                        log(f"sfx: {event} ({os.path.basename(path)})")
+                except (OSError, subprocess.SubprocessError) as exc:
+                    log(f"sfx: {event} failed ({exc})")
+        except Exception as exc:                 # noqa: BLE001 - never die
+            log(f"sfx: worker error ({exc})")
         finally:
-            _SFX_LOCK.release()
+            with _sfx_cond:
+                _sfx_current = None
+        # Burst continuation: keep the duck up briefly for follow-up
+        # presses, then unduck once.
+        with _sfx_cond:
+            if _sfx_pending is None:
+                _sfx_cond.wait(timeout=0.25)
+            has_pending = _sfx_pending is not None
+        if ducked and not has_pending:
+            try:
+                api("/api/music", {"action": "unduck"}, timeout=1.5)
+            except Exception:                    # noqa: BLE001
+                pass
+            ducked = False
 
-    threading.Thread(target=work, daemon=True).start()
+
+def play_sfx(event):
+    """Queue an SFX event for the worker thread.
+
+    Returns False when the event is coalesced away: a click arriving
+    while another sound is queued/playing behind a higher-priority
+    event.  Transition/error events replace a pending click and
+    interrupt a lower-priority sound already playing.
+    """
+    global _sfx_pending, _sfx_thread
+    prio = _SFX_PRIORITY.get(event, 0)
+    proc_to_interrupt = None
+    with _sfx_cond:
+        if _sfx_thread is None:
+            _sfx_thread = threading.Thread(
+                target=_sfx_worker, daemon=True, name="sfx")
+            _sfx_thread.start()
+        if _sfx_current is None and _sfx_pending is None:
+            _sfx_pending = event
+        elif prio == 0:
+            if _sfx_pending is not None:
+                return False
+            _sfx_pending = event
+        else:
+            pending_prio = _SFX_PRIORITY.get(_sfx_pending, -1) \
+                if _sfx_pending else -1
+            if pending_prio > prio:
+                return False
+            _sfx_pending = event
+            current_prio = _SFX_PRIORITY.get(_sfx_current, -1) \
+                if _sfx_current else -1
+            if current_prio < prio:
+                proc_to_interrupt = _sfx_proc
+        _sfx_cond.notify_all()
+    if proc_to_interrupt is not None:
+        try:
+            proc_to_interrupt.terminate()
+        except OSError:
+            pass
     return True
 
 

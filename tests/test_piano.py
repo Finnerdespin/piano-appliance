@@ -851,6 +851,58 @@ class ResetGateTests(unittest.TestCase):
         open(os.path.join(tmp.name, "button_click.mp3"), "wb").close()
         self.assertTrue(self.pad.find_sfx("button").endswith("button_click.mp3"))
 
+    def test_sfx_priority_event_not_skipped_by_click(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for name in ("button", "unlocked", "locked", "wrong_code"):
+            open(os.path.join(tmp.name, name + ".wav"), "wb").close()
+        played, calls = [], []
+
+        def fake_play(path, event=None):
+            played.append(os.path.basename(path))
+            time.sleep(0.25)
+            return 0
+
+        def fake_api(path, payload=None, method=None, timeout=4):
+            calls.append((payload or {}).get("action"))
+            return {}
+
+        old_dir, old_api, old_play =             self.pad.SFX_DIR, self.pad.api, self.pad._play_sfx_file
+        self.pad.SFX_DIR = tmp.name
+        self.pad.api = fake_api
+        self.pad._play_sfx_file = fake_play
+        try:
+            self.assertTrue(self.pad.play_sfx("button"))
+            # wait until the click is actually playing
+            deadline = time.monotonic() + 3
+            while not played and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(played, ["button.wav"])
+            self.assertTrue(self.pad.play_sfx("unlocked"))   # must not skip
+            self.assertFalse(self.pad.play_sfx("button"))    # coalesced away
+            deadline = time.monotonic() + 3
+            while played != ["button.wav", "unlocked.wav"] \
+                    and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(played, ["button.wav", "unlocked.wav"])
+            deadline = time.monotonic() + 3
+            while "unduck" not in calls and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(calls.count("duck"), 1)   # one duck per burst
+            self.assertEqual(calls.count("unduck"), 1)
+        finally:
+            self.pad.SFX_DIR = old_dir
+            self.pad.api = old_api
+            self.pad._play_sfx_file = old_play
+
+    def test_sfx_command_prefers_paplay_for_wav(self):
+        import shutil
+        wav_cmd = self.pad._sfx_command("/x/button.wav")
+        mp3_cmd = self.pad._sfx_command("/x/button.mp3")
+        if shutil.which("paplay"):
+            self.assertEqual(wav_cmd[0], "paplay")
+        self.assertEqual(mp3_cmd[0], "ffplay")
+
     def test_wifi_choice_logic(self):
         choose = self.pad.choose_wifi_command
         self.assertEqual(self.pad.WIFI_SSID, "Hackernet")
