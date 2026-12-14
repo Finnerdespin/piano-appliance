@@ -358,7 +358,14 @@ Hue Dimmer --Zigbee--> SONOFF dongle (ttyACM0)
 ```
 
 One-time setup on the Pi (needs internet once, for packages/downloads;
-afterwards everything runs locally):
+afterwards everything runs locally). Note: SONOFF dongles shipped with
+EmberZNet 6.10 firmware (EZSP protocol 8) are too old for current
+Zigbee2MQTT — if the log says `Adapter EZSP protocol version (8) is not
+supported by Host`, first flash coordinator firmware 8.0.3 over serial
+with `universal-silabs-flasher` (pip) and the
+`zbdonglee_zigbee_ncp_8.0.3.0_sw_flow_115200.gbl` image from
+darkxst/silabs-firmware-builder; no disassembly or BOOT-button press is
+needed.
 
 ```
 bash deploy/hue-piano-install.sh   # mosquitto + Node 22 + Zigbee2MQTT, units on

@@ -23,7 +23,7 @@ Z2M_VERSION="2.14.4"
 
 echo "==> packages: mosquitto, python3-paho-mqtt, build tools"
 sudo apt-get update
-sudo apt-get install -y mosquitto python3-paho-mqtt build-essential python3 \
+sudo apt-get install -y mosquitto mosquitto-clients python3-paho-mqtt build-essential python3 \
   curl git xz-utils
 
 echo "==> mosquitto: localhost only"
