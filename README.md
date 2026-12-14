@@ -62,6 +62,7 @@ and the external `fluidsynth` / `ffmpeg` binaries.
 | `sayo_lights.py` | Per-key RGB lighting over the vendor HID interface (cmd 16, RAM only, no flash writes). |
 | `a49_display.py` | Shows the currently playing song on the Komplete Kontrol A49's OLED (128×32 over HID, protocol per kontrol-rs). User unit `piano-display.service`. |
 | `a49_font.py` | 5×7 font data for the A49 display. |
+| `hue_piano.py` | Hue Dimmer Switch events (via Zigbee2MQTT/MQTT on the Pi) → music stop / volume. User unit `hue-piano.service`. |
 | `keymap.json` | Numpad key → action map (seed file; runtime copy in `~/.config/piano-pad/`). |
 | `deploy/` | systemd units and the udev rule. |
 | `install.sh` | Installs packages, scripts, units and udev rule. |
@@ -343,6 +344,57 @@ The signing key is created on first build at
 `~/.config/piano/android-debug.keystore` (override with
 `PIANO_ANDROID_KEYSTORE`, not in the repo): keep it around so upgrades
 install over the previous version instead of requiring an uninstall.
+
+### Hue Dimmer Switch (offline, no Hue Bridge)
+
+`hue_piano.py` turns a Philips Hue Dimmer Switch into a piano remote,
+entirely on the Pi — no Hue Bridge, no WiFi, no internet, no phone:
+
+```
+Hue Dimmer --Zigbee--> SONOFF dongle (ttyACM0)
+                         -> Zigbee2MQTT -> Mosquitto (127.0.0.1)
+                         -> hue_piano.py -> panel /api/hue-action
+                                              (loopback only)
+```
+
+One-time setup on the Pi (needs internet once, for packages/downloads;
+afterwards everything runs locally):
+
+```
+bash deploy/hue-piano-install.sh   # mosquitto + Node 22 + Zigbee2MQTT, units on
+```
+
+Then pair the dimmer (physical steps): open a pairing window
+(`mosquitto_pub -t zigbee2mqtt/bridge/request/permit_join -m '{"value": true, "time": 120}'`),
+hold the dimmer's **ON** button for 10 s close to the Pi until it blinks
+green, and rename the device in Zigbee2MQTT to `hue_dimmer` (the name in
+`~/.config/hue-piano/config.json`), then
+`systemctl --user restart hue-piano.service`.
+
+| Dimmer button | Behaviour |
+| --- | --- |
+| On/Off (OFF press/hold) | Stops ffplay music and the FluidSynth service (controlled stops via the panel, logged; repeated presses inside 2 s are one event). |
+| On/Off (ON press) | Logged only — never starts music. |
+| Brighter / Dimmer | Music volume ±5% (configurable to log-only). |
+| Hue | Logged only (configurable). |
+
+Turning music off is an edge trigger, not a state: you can start music
+again immediately (panel, pad after unlock, or phone app) while the
+lights/switch state is whatever it is; the synth service is started the
+usual way (power-on). `stop_music_on_off` / `stop_synth_on_off` in
+`~/.config/hue-piano/config.json` can disable either half.
+
+**Compromise, stated plainly:** a Zigbee end device joins one coordinator
+at a time, so pairing the dimmer to the Pi's dongle removes it from the
+Hue Bridge network — *that* dimmer no longer switches the lights. The
+lights themselves are untouched: they stay on the Hue Bridge and the Hue
+app (and any other Hue switches) keep controlling them exactly as before.
+Making the same dimmer both drive bridge-paired lights and report to the
+Pi would need a Pi↔Bridge network link, which this setup avoids by
+design. To undo: remove the dimmer in Zigbee2MQTT and re-pair it to the
+Hue Bridge in the Hue app; `systemctl --user disable --now hue-piano
+zigbee2mqtt` stops the Pi side. Flicking the lights off in the app does
+not stop the music — only this dimmer's OFF press does.
 
 ### Music transport
 

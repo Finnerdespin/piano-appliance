@@ -24,6 +24,7 @@ import music_player  # noqa: E402
 import pad_config  # noqa: E402
 import sayo_lights  # noqa: E402
 import a49_display  # noqa: E402
+import hue_piano  # noqa: E402
 
 
 class FakeProc:
@@ -1132,6 +1133,83 @@ class WebPowerTests(unittest.TestCase):
         self.assertTrue(result["started"])
         self.assertEqual(result["addr"], "10.42.0.1")
         self.assertEqual(len(spawned), 1)
+
+class HuePianoTests(unittest.TestCase):
+    def test_classify_action_table(self):
+        cases = {
+            "off-press": "off", "off-hold": "off", "off-release": None,
+            "on-press": "on", "on-hold": "on", "on-release": None,
+            "brightness_up-press": "brighter",
+            "brightness_up-hold": "brighter",
+            "brightness_down-press": "dimmer",
+            "hue-press": "hue", "something-else": None,
+        }
+        for action, expected in cases.items():
+            with self.subTest(action=action):
+                self.assertEqual(
+                    hue_piano.classify_action({"action": action}), expected)
+        self.assertEqual(hue_piano.classify_action({"state": "OFF"}), "off")
+        self.assertEqual(hue_piano.classify_action({"state": "ON"}), "on")
+        self.assertIsNone(hue_piano.classify_action({}))
+        self.assertIsNone(hue_piano.classify_action("not a dict"))
+
+    def _controller(self, **overrides):
+        sent = []
+        cfg = dict(hue_piano.DEFAULT_CONFIG)
+        cfg.update(overrides)
+        controller = hue_piano.HuePianoController(
+            cfg, lambda payload: sent.append(payload) or {"ok": True})
+        return controller, sent
+
+    def test_off_sends_stop_and_debounces(self):
+        controller, sent = self._controller()
+        first = controller.handle_payload({"action": "off-press"}, now=100.0)
+        self.assertTrue(first["sent"])
+        self.assertEqual(sent, [{"event": "off", "stop_music": True,
+                                 "stop_synth": True}])
+        again = controller.handle_payload({"action": "off-hold"}, now=101.0)
+        self.assertTrue(again["suppressed"])
+        self.assertEqual(len(sent), 1)
+        later = controller.handle_payload({"action": "off-press"}, now=103.0)
+        self.assertTrue(later["sent"])
+        self.assertEqual(len(sent), 2)
+
+    def test_off_respects_config_switches(self):
+        controller, sent = self._controller(stop_music_on_off=False,
+                                            stop_synth_on_off=False)
+        controller.handle_payload({"action": "off-press"}, now=0.0)
+        self.assertEqual(sent, [{"event": "off", "stop_music": False,
+                                 "stop_synth": False}])
+
+    def test_on_never_starts_anything(self):
+        controller, sent = self._controller()
+        result = controller.handle_payload({"action": "on-press"}, now=0.0)
+        self.assertFalse(result["sent"])
+        self.assertEqual(sent, [])
+
+    def test_brighter_dimmer_default_to_volume(self):
+        controller, sent = self._controller()
+        controller.handle_payload({"action": "brightness_up-press"}, now=0.0)
+        controller.handle_payload({"action": "brightness_down-press"}, now=1.0)
+        self.assertEqual(sent, [{"event": "brighter"}, {"event": "dimmer"}])
+
+    def test_brighter_log_only_when_configured(self):
+        controller, sent = self._controller(brighter_action="log")
+        result = controller.handle_payload(
+            {"action": "brightness_up-press"}, now=0.0)
+        self.assertFalse(result["sent"])
+        self.assertEqual(sent, [])
+
+    def test_transport_failure_is_reported_not_raised(self):
+        def boom(_payload):
+            raise OSError("panel down")
+        controller = hue_piano.HuePianoController(
+            dict(hue_piano.DEFAULT_CONFIG), boom)
+        result = controller.handle_payload({"action": "off-press"}, now=0.0)
+        self.assertFalse(result["sent"])
+        self.assertIn("panel down", result["error"])
+
+
 
 if __name__ == "__main__":
     unittest.main()

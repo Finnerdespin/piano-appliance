@@ -1,0 +1,13 @@
+[Unit]
+Description=Zigbee2MQTT (SONOFF dongle, local only)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/finn/.local/share/zigbee2mqtt
+ExecStart=/home/finn/.local/node/current/bin/node /home/finn/.local/share/zigbee2mqtt/index.js
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
