@@ -29,6 +29,7 @@ from pad_config import (
     DEFAULT_CODE,
     DEFAULT_KEYMAP,
     KEYMAP_PATH,
+    PIANO_VOLUME_MAX,
     POSITIONS,
     STATUS_PATH,
 )
@@ -138,114 +139,54 @@ class IdleTimer:
         return self.expired(now, locked)
 
 
-# Holding a volume key ramps the volume: the initial press adjusts once,
-# then adjust_volume(+-5) re-fires every VOLUME_RAMP_MS until release.
-# Software-side only -- device autorepeat (value=2) events stay ignored.
-VOLUME_RAMP_MS = 150
-VOLUME_DELTAS = {"volume_up": 5, "volume_down": -5}
+# Key-press guard: the pad sometimes emits duplicate press events or very
+# fast switch bounce (press-release-press within a few ms).  ``press(key)``
+# rejects a press for a key that is already down (no release seen yet) so
+# one physical press can never fire its action twice; ``debounced(...)``
+# additionally rate-limits accepted presses per key (used for PIN digits,
+# where a bounced digit would corrupt or double-consume the code).
+# Pure state machine (like ResetGate/IdleTimer), unit-tested without
+# hardware.  There is deliberately NO hold-to-ramp for volume: one press
+# is exactly one +-5% step, however long the key is held.
+DIGIT_DEBOUNCE_SECONDS = 0.08
+POWER_DEBOUNCE_SECONDS = 0.35
 
 
-class VolumeHoldTracker:
-    """Track a held volume key and when its next ramp step is due.
+class KeyPressGuard:
+    """Track physically-down keys and per-key accepted-press timestamps."""
 
-    Pure state machine (like ResetGate/IdleTimer), unit-tested without
-    hardware.  ``press(key, action, now)`` records a volume_up/down press
-    (replacing any previously held volume key); other actions are ignored.
-    ``release(key)`` clears the hold when that key is released.
-    ``due(now, locked, power_off)`` returns a list with one volume delta
-    when a ramp step is due, else an empty list.  While locked or powered
-    off it returns [] without consuming the pending step, so ramping
-    pauses (single step, no catch-up burst) and resumes when ungated.
-    ``now`` values are monotonic seconds, like IdleTimer/ResetGate.
-    """
+    def __init__(self):
+        self._down = set()
+        self._last_accepted = {}
 
-    def __init__(self, interval_ms=VOLUME_RAMP_MS, interval_seconds=None):
-        if interval_seconds is not None:
-            interval_ms = float(interval_seconds) * 1000.0
-        self.interval_ms = float(interval_ms)
-        self.interval = self.interval_ms / 1000.0
-        self.interval_seconds = self.interval
-        self._key = None
-        self._action = None
-        self._delta = 0
-        self._pressed_at = None
-        self._next_due = None
-
-    @property
-    def held_key(self):
-        return self._key
-
-    # Short aliases for convenience in daemon()/tests.
-    @property
-    def key(self):
-        return self._key
-
-    @property
-    def held_action(self):
-        return self._action
-
-    @property
-    def action(self):
-        return self._action
-
-    @property
-    def pressed_at(self):
-        return self._pressed_at
-
-    def __bool__(self):
-        return self._key is not None
-
-    def is_held(self, key=None):
-        if self._key is None:
+    def press(self, key):
+        """Record a press.  False when the key is already down."""
+        if key in self._down:
             return False
-        return key is None or key == self._key
-
-    def press(self, key, action, now=None):
-        """Record a volume-key press.  True when a hold was recorded."""
-        delta = VOLUME_DELTAS.get(action)
-        if delta is None:
-            return False
-        if now is None:
-            now = time.monotonic()
-        self._key = key
-        self._action = action
-        self._delta = delta
-        self._pressed_at = now
-        self._next_due = now + self.interval
+        self._down.add(key)
         return True
 
     def release(self, key=None):
-        """Clear the hold (only when `key` is the held key, if given)."""
-        if self._key is None:
+        """Forget a key going up (or every key when key is None)."""
+        if key is None:
+            self._down.clear()
+        else:
+            self._down.discard(key)
+
+    def clear(self):
+        """Forget every key's down state (device detached)."""
+        self._down.clear()
+
+    def is_down(self, key):
+        return key in self._down
+
+    def debounced(self, key, now, min_interval):
+        """True (and stamp `now`) when >= min_interval since last accept."""
+        last = self._last_accepted.get(key)
+        if last is not None and now - last < min_interval:
             return False
-        if key is not None and key != self._key:
-            return False
-        self._key = None
-        self._action = None
-        self._delta = 0
-        self._pressed_at = None
-        self._next_due = None
+        self._last_accepted[key] = now
         return True
-
-    # Alias: releasing/clearing are the same "stop tracking" operation.
-    def clear(self, key=None):
-        return self.release(key)
-
-    def due(self, now=None, locked=False, power_off=False):
-        """[delta] when a ramp step is due now, else []."""
-        if now is None:
-            now = time.monotonic()
-        if locked or power_off or self._key is None or self._next_due is None:
-            return []
-        # 1e-6 s tolerance: float addition at a large monotonic base
-        # (e.g. 100.15 + 0.15) can land a hair past the exact boundary.
-        if now + 1e-6 < self._next_due:
-            return []
-        delta = self._delta
-        # Reschedule from now (not += interval) so a blocked loop or a
-        # long gated stretch yields one step, never a catch-up burst.
-        self._next_due = now + self.interval
-        return [delta]
 
 
 # --------------------------------------------------------------------------- #
@@ -388,8 +329,8 @@ def adjust_volume(delta):
     elif mode == "piano":
         # Piano volume is FluidSynth's own stream gain, NOT the master sink
         # (the sink would audibly move the music too).
-        volume = cfg.get("piano_volume", 100)
-        target = max(0, min(100, int(volume) + delta))
+        volume = cfg.get("piano_volume", PIANO_VOLUME_MAX)
+        target = max(0, min(PIANO_VOLUME_MAX, int(volume) + delta))
         api("/api/config", {"piano_volume": target})
         part = f"piano {volume}%->{target}%"
     else:                                  # music
@@ -487,8 +428,9 @@ ACTION_HANDLERS["music_shuffle"] = action_music_shuffle
 SELFUPDATE_PATH = os.environ.get("PIANO_SELFUPDATE",
                                  "/usr/local/bin/piano-selfupdate")
 
-# WiFi network the Enter/power key tries to join on every press (e.g. when
-# the Pi is moved to another place).  An existing NetworkManager profile
+# WiFi network the Enter/power key tries to (re)join when waking the
+# appliance (e.g. when the Pi is moved to another place).  An existing
+# NetworkManager profile
 # is used when present; otherwise an open-network connect is attempted.
 WIFI_SSID = os.environ.get("PIANO_WIFI_SSID", "Hackernet").strip()
 
@@ -499,17 +441,27 @@ def _nmcli_lines(args):
                              text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return []
-    return [line.strip() for line in (out.stdout or "").splitlines()
+    # NB: only drop empty lines, never surrounding spaces: profile and
+    # SSID names may legitimately end with a space (the "Hackernet "
+    # hotspot SSID and its connection profile both do).
+    return [line.rstrip("\r\n") for line in (out.stdout or "").splitlines()
             if line.strip()]
 
 
 def choose_wifi_command(ssid, profiles, active_ssid):
-    """argv to join `ssid`, or None when already connected / no nmcli path."""
-    if active_ssid == ssid:
+    """argv to join `ssid`, or None when already connected / no nmcli path.
+
+    Names are compared stripped (the live SSID/profile may carry a
+    trailing space, e.g. "Hackernet "), but the matched profile name is
+    passed to nmcli verbatim because connection ids must match exactly.
+    """
+    wanted = (ssid or "").strip()
+    if active_ssid and active_ssid.strip() == wanted:
         return None
-    if ssid in profiles:
-        return ["connection", "up", "id", ssid]
-    return ["device", "wifi", "connect", ssid]
+    for name in profiles:
+        if name.strip() == wanted:
+            return ["connection", "up", "id", name]
+    return ["device", "wifi", "connect", wanted]
 
 
 def try_wifi_connect(ssid=WIFI_SSID):
@@ -971,9 +923,9 @@ def daemon():
     # Auto-lock after AUTOLOCK_SECONDS idle (any key press/release counts).
     idle_timer = IdleTimer()
 
-    # Hold-to-ramp volume: software tracking of held volume keys so a
-    # sustained press keeps stepping volume every VOLUME_RAMP_MS.
-    volume_tracker = VolumeHoldTracker()
+    # Duplicate-press / bounce guard (see KeyPressGuard): one physical
+    # press fires its action at most once.
+    press_guard = KeyPressGuard()
 
     def _blink_reset(generation):
         while reset_gate.generation == generation and \
@@ -1060,20 +1012,6 @@ def daemon():
             schedule_lights(True, "auto-locked after 15s idle")
             log(f"auto-locked after {AUTOLOCK_SECONDS:g}s idle")
             play_sfx("locked")
-        # Hold-to-ramp: re-fire the volume step while a volume key is
-        # held.  Same locked/power_off gating as a normal volume press;
-        # due() suppresses output while gated but keeps the hold tracked
-        # until its release event arrives.
-        held_key = volume_tracker.held_key
-        if held_key is not None:
-            for delta in volume_tracker.due(now, locked=locked,
-                                            power_off=power_off):
-                last_action[held_key] = now
-                idle_timer.touch(now)
-                try:
-                    adjust_volume(delta)
-                except (urllib.error.URLError, OSError, ValueError) as exc:
-                    log(f"{held_key}: volume ramp failed: {exc}")
         if now - last_scan >= 5.0:
             last_scan = now
             present = set()
@@ -1098,16 +1036,15 @@ def daemon():
                     except OSError:
                         pass
                     # A release event may never arrive for a held key on
-                    # a vanished device; don't leave it ramping forever.
-                    volume_tracker.release()
+                    # a vanished device; forget all key states.
+                    press_guard.clear()
                     log(f"detached {path}")
 
         if not fds:
             time.sleep(1)
             continue
 
-        # Poll faster while a volume key is held so ramp steps are timely.
-        select_timeout = 0.05 if volume_tracker.is_held() else 1.0
+        select_timeout = 1.0
         try:
             ready, _, _ = select.select(list(fds.values()), [], [],
                                         select_timeout)
@@ -1119,7 +1056,7 @@ def daemon():
                 except OSError:
                     pass
             fds.clear()
-            volume_tracker.release()
+            press_guard.clear()
             continue
 
         for fd in ready:
@@ -1134,7 +1071,7 @@ def daemon():
                             fds.pop(path).close()
                         except OSError:
                             pass
-                        volume_tracker.release()
+                        press_guard.clear()
                         log(f"detached {path} (read failed)")
                 continue
             _, _, etype, code_num, value = EVENT.unpack(data)
@@ -1144,9 +1081,12 @@ def daemon():
             idle_timer.touch(time.monotonic())   # any press/release is use
 
             if value == 0:                  # key released
-                volume_tracker.release(key)
+                press_guard.release(key)
                 restore_led_on_release(key)
                 continue
+
+            if not press_guard.press(key):
+                continue        # duplicate press/bounce: key already down
 
             if key not in seen:
                 seen.add(key)
@@ -1158,6 +1098,9 @@ def daemon():
                     log(f"key {key} (unmapped)")
 
             if key in DIGIT_KEYS:
+                if not press_guard.debounced(key, time.monotonic(),
+                                             DIGIT_DEBOUNCE_SECONDS):
+                    continue    # switch bounce: too-fast repeat, ignore
                 digit = DIGIT_KEYS[key]
                 entered = (entered + digit)[-len(code):]
                 if entered == code:
@@ -1190,14 +1133,6 @@ def daemon():
                 continue
 
             act = keymap.get(key)
-            # Record volume holds before the locked/power_off gates below:
-            # the handler gate decides the first step, due() gates ramps,
-            # and the release event still clears the hold either way.
-            # The existing handler below performs the initial +-5 step;
-            # the first ramp is not due until press_time + VOLUME_RAMP_MS,
-            # so the 80 ms last_action debounce cannot double-fire it.
-            if act in VOLUME_DELTAS:
-                volume_tracker.press(key, act, time.monotonic())
             if act != "power_toggle":
                 # Every other key press clicks, even locked/ignored ones.
                 # The Enter/power key clicks after its toggle instead (see
@@ -1209,12 +1144,10 @@ def daemon():
                 # Appliance power: works while locked (and while off, to
                 # wake again), so special-case it before the locked check.
                 stamp = time.monotonic()
-                if stamp - last_action.get(key, 0) < 0.08:
+                if stamp - last_action.get(key, 0) < POWER_DEBOUNCE_SECONDS:
                     continue
                 last_action[key] = stamp
                 was_off = power_off
-                # Every Enter press also tries to (re)join the WiFi network.
-                threading.Thread(target=try_wifi_connect, daemon=True).start()
                 if not power_toggle_allowed(locked, power_off):
                     log("power off ignored while locked (unlock with PIN first)")
                     play_sfx("button")
@@ -1240,8 +1173,11 @@ def daemon():
                                 "power off" if power_off else "power on")
                 play_sfx("button")
                 if was_off and not power_off:
-                    # Waking up also checks git for updates and applies
-                    # them itself — no SSH needed from another machine.
+                    # Waking up also (re)joins the WiFi network and checks
+                    # git for updates, applying them itself — no SSH needed
+                    # from another machine.
+                    threading.Thread(target=try_wifi_connect,
+                                     daemon=True).start()
                     spawn_selfupdate()
                 continue
             if act == "bluetooth_toggle":

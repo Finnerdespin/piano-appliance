@@ -1,4 +1,4 @@
-"""Unit tests for pad hold-to-ramp volume and the A49 instrument overlay.
+"""Unit tests for the pad key-press guard and the A49 instrument overlay.
 
 Run from the repo root:
 
@@ -28,99 +28,46 @@ def load_pad_module(name="piano_pad"):
     return module
 
 
-class VolumeHoldTrackerTests(unittest.TestCase):
+class KeyPressGuardTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.pad = load_pad_module("piano_pad")
 
-    def test_ramp_interval_constant(self):
-        self.assertEqual(self.pad.VOLUME_RAMP_MS, 150)
-        tracker = self.pad.VolumeHoldTracker()
-        self.assertEqual(tracker.interval_ms, 150.0)
-        self.assertAlmostEqual(tracker.interval, 0.15)
+    def test_no_hold_to_ramp(self):
+        # The ramp was removed on purpose: one press = exactly one step.
+        self.assertFalse(hasattr(self.pad, "VolumeHoldTracker"))
+        self.assertFalse(hasattr(self.pad, "VOLUME_RAMP_MS"))
 
-    def test_press_records_hold_and_due_after_interval(self):
-        tracker = self.pad.VolumeHoldTracker()
-        self.assertFalse(tracker.is_held())
-        self.assertEqual(tracker.due(100.0), [])
-        self.assertTrue(tracker.press("KEY_KPADD", "volume_up", 100.0))
-        self.assertTrue(tracker.is_held())
-        self.assertTrue(tracker.is_held("KEY_KPADD"))
-        self.assertFalse(tracker.is_held("KEY_KPSUBTRACT"))
-        self.assertEqual(tracker.held_key, "KEY_KPADD")
-        self.assertEqual(tracker.held_action, "volume_up")
-        # Nothing before the 150 ms interval elapses (so the initial
-        # press step is never doubled by a ramp).
-        self.assertEqual(tracker.due(100.0), [])
-        self.assertEqual(tracker.due(100.14), [])
-        # One step at the interval, then the next only a full interval later.
-        self.assertEqual(tracker.due(100.15), [5])
-        self.assertEqual(tracker.due(100.20), [])
-        self.assertEqual(tracker.due(100.30), [5])
+    def test_duplicate_press_rejected_until_release(self):
+        guard = self.pad.KeyPressGuard()
+        self.assertTrue(guard.press("KEY_KP2"))
+        self.assertTrue(guard.is_down("KEY_KP2"))
+        self.assertFalse(guard.press("KEY_KP2"))   # bounce/duplicate
+        guard.release("KEY_KP2")
+        self.assertFalse(guard.is_down("KEY_KP2"))
+        self.assertTrue(guard.press("KEY_KP2"))
 
-    def test_press_down_yields_negative_delta(self):
-        tracker = self.pad.VolumeHoldTracker()
-        tracker.press("KEY_KPSUBTRACT", "volume_down", 0.0)
-        self.assertEqual(tracker.due(0.14), [])
-        self.assertEqual(tracker.due(0.15), [-5])
-        self.assertEqual(tracker.due(0.30), [-5])
+    def test_release_of_other_key_keeps_down_state(self):
+        guard = self.pad.KeyPressGuard()
+        guard.press("KEY_KPENTER")
+        guard.release("KEY_SOMETHINGELSE")
+        self.assertTrue(guard.is_down("KEY_KPENTER"))
+        self.assertFalse(guard.press("KEY_KPENTER"))
 
-    def test_release_stops_ramping(self):
-        tracker = self.pad.VolumeHoldTracker()
-        tracker.press("KEY_KPADD", "volume_up", 10.0)
-        self.assertEqual(tracker.due(10.15), [5])
-        tracker.release("KEY_KPADD")
-        self.assertFalse(tracker.is_held())
-        self.assertIsNone(tracker.held_key)
-        self.assertEqual(tracker.due(10.30), [])
-        self.assertEqual(tracker.due(11.0), [])
+    def test_clear_forgets_all_keys(self):
+        guard = self.pad.KeyPressGuard()
+        guard.press("KEY_A")
+        guard.press("KEY_B")
+        guard.clear()
+        self.assertTrue(guard.press("KEY_A"))
+        self.assertTrue(guard.press("KEY_B"))
 
-    def test_release_of_other_key_does_not_stop_hold(self):
-        tracker = self.pad.VolumeHoldTracker()
-        tracker.press("KEY_KPADD", "volume_up", 0.0)
-        tracker.release("KEY_SOMETHINGELSE")
-        self.assertTrue(tracker.is_held("KEY_KPADD"))
-        self.assertEqual(tracker.due(0.15), [5])
-
-    def test_locked_and_power_off_suppress_due(self):
-        tracker = self.pad.VolumeHoldTracker()
-        tracker.press("KEY_KPADD", "volume_up", 100.0)
-        self.assertEqual(tracker.due(100.2, locked=True), [])
-        self.assertEqual(tracker.due(100.2, power_off=True), [])
-        self.assertEqual(tracker.due(100.2, locked=True, power_off=True), [])
-        # The hold is still tracked through the gated stretch ...
-        self.assertTrue(tracker.is_held())
-        # ... and a single (non-burst) step is pending once ungated.
-        self.assertEqual(tracker.due(100.2), [5])
-        self.assertEqual(tracker.due(100.2), [])       # no catch-up burst
-        self.assertEqual(tracker.due(100.35), [5])
-
-    def test_switching_from_up_to_down_replaces_hold(self):
-        tracker = self.pad.VolumeHoldTracker()
-        tracker.press("KEY_KPADD", "volume_up", 0.0)
-        tracker.press("KEY_KPSUBTRACT", "volume_down", 0.05)
-        self.assertEqual(tracker.held_key, "KEY_KPSUBTRACT")
-        self.assertEqual(tracker.held_action, "volume_down")
-        # The old key's (hypothetical late) release must not cancel the new hold.
-        tracker.release("KEY_KPADD")
-        self.assertTrue(tracker.is_held("KEY_KPSUBTRACT"))
-        # Schedule restarts from the second press, with the new delta.
-        self.assertEqual(tracker.due(0.19), [])
-        self.assertEqual(tracker.due(0.20), [-5])
-
-    def test_non_volume_press_is_ignored(self):
-        tracker = self.pad.VolumeHoldTracker()
-        self.assertFalse(tracker.press("KEY_A", "chord", 0.0))
-        self.assertFalse(tracker.press("KEY_B", "power_toggle", 0.0))
-        self.assertFalse(tracker.is_held())
-        self.assertEqual(tracker.due(1.0), [])
-
-    def test_repress_same_key_resets_schedule(self):
-        tracker = self.pad.VolumeHoldTracker()
-        tracker.press("KEY_KPADD", "volume_up", 0.0)
-        tracker.press("KEY_KPADD", "volume_up", 0.10)
-        self.assertEqual(tracker.due(0.24), [])
-        self.assertEqual(tracker.due(0.25), [5])
+    def test_debounced_rate_limits_per_key(self):
+        guard = self.pad.KeyPressGuard()
+        self.assertTrue(guard.debounced("KEY_KP2", 100.0, 0.08))
+        self.assertFalse(guard.debounced("KEY_KP2", 100.05, 0.08))
+        self.assertTrue(guard.debounced("KEY_KP2", 100.09, 0.08))
+        self.assertTrue(guard.debounced("KEY_KP3", 100.05, 0.08))
 
 
 class InstrumentOverlayTests(unittest.TestCase):

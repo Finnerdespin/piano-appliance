@@ -32,6 +32,14 @@ LOUDNESS_CACHE_PATH = os.path.expanduser("~/.local/share/piano/loudness.json")
 LOUDNORM_CACHE_PATH = LOUDNESS_CACHE_PATH
 LOUDNESS_PATH = LOUDNESS_CACHE_PATH
 _LOUDNESS_CACHE_PATH_ORIGINAL = LOUDNESS_CACHE_PATH
+DURATION_CACHE_PATH = os.path.expanduser("~/.local/share/piano/durations.json")
+_DURATION_CACHE_PATH_ORIGINAL = DURATION_CACHE_PATH
+DURATION_RETRY_SECONDS = 120.0       # wait before re-probing a failed file
+
+
+def _duration_cache_path():
+    """Current duration-cache path (honours monkeypatching)."""
+    return globals().get("DURATION_CACHE_PATH") or _DURATION_CACHE_PATH_ORIGINAL
 
 
 def _loudness_cache_path():
@@ -122,15 +130,21 @@ class MusicPlayer:
         self._started_at = None       # monotonic time the position was 0
         self._paused_since = None
         self._ducked = False          # paused by an SFX duck (auto-resume)
-        self._duration_cache = {}
+        self._duration_cache = {}     # path -> duration seconds (probed OK)
+        self._duration_disk_cache = {}  # path -> {size, mtime, duration}
+        self._duration_lock = threading.Lock()
+        self._duration_failed_at = {}  # path -> monotonic of last failed probe
         self._last_saved = 0.0
         self._save_interval = 5.0     # seconds between position checkpoints
         os.makedirs(MUSIC_DIR, exist_ok=True)
         self._load_loudness_cache()
+        self._load_duration_cache()
         self._scan_locked()
         self._restore_state_locked()
         t = threading.Thread(target=self._watch_loop, daemon=True)
         t.start()
+        t2 = threading.Thread(target=self._duration_probe_loop, daemon=True)
+        t2.start()
 
     # ------------------------------------------------------------------ #
     # public
@@ -465,10 +479,81 @@ class MusicPlayer:
         self._playlist = name
         self._clear_shuffle_locked()
 
+    def _load_duration_cache(self):
+        """Load persisted probe results (tolerant of missing/corrupt)."""
+        cache = {}
+        try:
+            with open(_duration_cache_path(), "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:                        # noqa: BLE001 - tolerant
+            data = None
+        if isinstance(data, dict):
+            for path, entry in data.items():
+                if not isinstance(path, str) or not isinstance(entry, dict):
+                    continue
+                try:
+                    duration = float(entry.get("duration"))
+                    size = int(entry["size"])
+                    mtime = float(entry["mtime"])
+                except (TypeError, ValueError, KeyError):
+                    continue
+                if duration > 0:
+                    cache[path] = {"size": size, "mtime": mtime,
+                                   "duration": duration}
+        with self._duration_lock:
+            self._duration_disk_cache = cache
+
+    def _save_duration_cache(self):
+        """Persist probe results (thread-safe, best effort)."""
+        path = _duration_cache_path()
+        with self._duration_lock:
+            data = {k: dict(v) for k, v in self._duration_disk_cache.items()}
+        try:
+            directory = os.path.dirname(path)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            os.replace(tmp, path)
+        except Exception:                        # noqa: BLE001 - best effort
+            pass
+
+    def _disk_duration(self, path):
+        """Persisted duration for path when size+mtime still match."""
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        with self._duration_lock:
+            entry = self._duration_disk_cache.get(path)
+        if entry and entry.get("size") == st.st_size and \
+                entry.get("mtime") == st.st_mtime:
+            return entry.get("duration")
+        return None
+
     def _duration_for(self, path):
-        if path in self._duration_cache:
-            return self._duration_cache[path]
-        value = None
+        """Track duration in seconds via ffprobe, or None when unknown.
+
+        Successful probes are cached in memory and persisted (validated
+        by size+mtime on later loads).  Failures are remembered only for
+        DURATION_RETRY_SECONDS, so a transient ffprobe error cannot stick
+        a song at "--:--" forever.
+        """
+        with self._duration_lock:
+            cached = self._duration_cache.get(path)
+            failed_at = self._duration_failed_at.get(path)
+        if cached:
+            return cached
+        if failed_at is not None and \
+                time.monotonic() - failed_at < DURATION_RETRY_SECONDS:
+            return None
+        value = self._disk_duration(path)
+        if value:
+            with self._duration_lock:
+                self._duration_cache[path] = value
+            return value
+        probed = None
         rc, out, _ = _run(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration",
              "-of", "csv=p=0", path], timeout=5)
@@ -476,11 +561,53 @@ class MusicPlayer:
             try:
                 parsed = float((out or "").strip().splitlines()[0])
                 if parsed > 0:
-                    value = parsed
+                    probed = parsed
             except (ValueError, IndexError):
-                value = None
-        self._duration_cache[path] = value
-        return value
+                probed = None
+        if probed:
+            with self._duration_lock:
+                self._duration_cache[path] = probed
+                self._duration_failed_at.pop(path, None)
+                try:
+                    st = os.stat(path)
+                    self._duration_disk_cache[path] = {
+                        "size": st.st_size, "mtime": st.st_mtime,
+                        "duration": probed}
+                except OSError:
+                    pass
+            self._save_duration_cache()
+            return probed
+        with self._duration_lock:
+            self._duration_failed_at[path] = time.monotonic()
+        return None
+
+    def _duration_probe_loop(self):
+        """Background prober: fill in durations for the whole library.
+
+        Runs forever (daemon thread): whenever tracks lack a duration,
+        probe them one by one (outside the player lock) and store the
+        result on the track dicts.  This is what makes every song show
+        its length in the panel/app instead of "--:--" (previously only
+        the currently-playing track was ever probed, on spawn).
+        """
+        while True:
+            try:
+                with self._lock:
+                    todo = [t["path"] for t in self._tracks
+                            if not t.get("duration")]
+                probed_any = False
+                for path in todo:
+                    value = self._duration_for(path)
+                    if value:
+                        probed_any = True
+                        with self._lock:
+                            for t in self._tracks:
+                                if t["path"] == path:
+                                    t["duration"] = value
+                                    break
+                time.sleep(0.05 if probed_any else 3.0)
+            except Exception:                    # noqa: BLE001 - keep alive
+                time.sleep(3.0)
 
     def _note_duration_locked(self, track):
         if track is not None:
@@ -948,6 +1075,10 @@ class MusicPlayer:
     def _snapshot_locked(self):
         folders = self._folders_locked()
         cur = self._current_locked()
+        if cur is not None and not cur.get("duration"):
+            # Lazily probe the current track so seek/progress work even
+            # before the background prober reaches it (cached afterwards).
+            cur["duration"] = self._duration_for(cur["path"])
         proc_alive = self._proc is not None and self._proc.poll() is None
         playing = proc_alive and not self._paused
         paused = proc_alive and self._paused
@@ -1446,6 +1577,7 @@ class MusicPlayer:
                     "source": source,
                     "path": real,
                     "folder": folder,
+                    "duration": self._disk_duration(real),
                 })
 
     def _mount_removable_best_effort(self):

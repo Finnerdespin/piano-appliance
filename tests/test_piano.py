@@ -65,6 +65,7 @@ def make_player(testcase, files=("alpha.mp3", "bravo.mp3", "charlie.mp3")):
     old_loud = (music_player.LOUDNESS_CACHE_PATH,
                 music_player.LOUDNORM_CACHE_PATH,
                 music_player.LOUDNESS_PATH)
+    old_dur_path = music_player.DURATION_CACHE_PATH
     old_loudnorm_env = os.environ.get("PIANO_DISABLE_LOUDNORM")
     music_player.MUSIC_DIR = music_dir
     music_player.SCAN_ROOTS = ()
@@ -73,6 +74,7 @@ def make_player(testcase, files=("alpha.mp3", "bravo.mp3", "charlie.mp3")):
     music_player.LOUDNESS_CACHE_PATH = loud_path
     music_player.LOUDNORM_CACHE_PATH = loud_path
     music_player.LOUDNESS_PATH = loud_path
+    music_player.DURATION_CACHE_PATH = os.path.join(tmp.name, "durations.json")
     os.environ["PIANO_DISABLE_LOUDNORM"] = "1"
     testcase.addCleanup(setattr, music_player, "MUSIC_DIR", old_dir)
     testcase.addCleanup(setattr, music_player, "SCAN_ROOTS", old_roots)
@@ -80,6 +82,7 @@ def make_player(testcase, files=("alpha.mp3", "bravo.mp3", "charlie.mp3")):
     testcase.addCleanup(setattr, music_player, "LOUDNESS_CACHE_PATH", old_loud[0])
     testcase.addCleanup(setattr, music_player, "LOUDNORM_CACHE_PATH", old_loud[1])
     testcase.addCleanup(setattr, music_player, "LOUDNESS_PATH", old_loud[2])
+    testcase.addCleanup(setattr, music_player, "DURATION_CACHE_PATH", old_dur_path)
 
     def _restore_loudnorm_env():
         if old_loudnorm_env is None:
@@ -114,6 +117,44 @@ class MusicPlayerTests(unittest.TestCase):
         self.assertEqual(snap["repeat"], "off")
         self.assertEqual(snap["current"], -1)
         self.assertEqual(snap["up_next_name"], "alpha.mp3")  # would start here
+
+    def test_tracks_carry_duration_key_and_probe_retries_after_failure(self):
+        player, music_dir = make_player(self)
+        snap = player.snapshot()
+        # Every track carries a duration entry (None until probed) so the
+        # panel/app never hits a missing key.
+        self.assertTrue(snap["tracks"])
+        self.assertTrue(all("duration" in t for t in snap["tracks"]))
+
+        # A file outside the scanned library, so the background prober
+        # thread (which iterates _tracks) cannot race this test.
+        probe_path = os.path.join(os.path.dirname(music_dir), "probe.mp3")
+        with open(probe_path, "wb") as fh:
+            fh.write(b"not real audio")
+
+        calls = []
+
+        def flaky(cmd, timeout=10):
+            calls.append(cmd)
+            if len(calls) == 1:
+                return 1, "", "boom"
+            return 0, "12.5\n", ""
+
+        old_run = music_player._run
+        old_retry = music_player.DURATION_RETRY_SECONDS
+        music_player._run = flaky
+        music_player.DURATION_RETRY_SECONDS = 0.0
+        self.addCleanup(setattr, music_player, "_run", old_run)
+        self.addCleanup(setattr, music_player, "DURATION_RETRY_SECONDS", old_retry)
+
+        # First probe fails -> None, and the failure is not cached as a
+        # permanent answer: the next call probes again and succeeds.
+        self.assertIsNone(player._duration_for(probe_path))
+        self.assertEqual(player._duration_for(probe_path), 12.5)
+        # Success is cached (memory and validated disk cache).
+        self.assertEqual(player._duration_for(probe_path), 12.5)
+        self.assertEqual(player._disk_duration(probe_path), 12.5)
+        self.assertEqual(len(calls), 2)
 
     def test_up_next_sequential_and_repeat_all(self):
         player, _ = make_player(self)
@@ -1056,12 +1097,21 @@ class VolumeModeTests(unittest.TestCase):
         web.CONFIG_DIR = tmp.name
         self.addCleanup(setattr, web, "CONFIG_PATH", old_path)
         self.addCleanup(setattr, web, "CONFIG_DIR", old_dir)
-        result = web.api_config({"piano_volume": 55})
-        self.assertEqual(web.load_config()["piano_volume"], 55)
+        result = web.api_config({"piano_volume": 30})
+        self.assertEqual(web.load_config()["piano_volume"], 30)
         self.assertEqual(web.load_config()["sink_volume"], 80)  # master untouched
         self.assertIn("piano_volume_applied", result)
+        # Hard cap at 40: requests above it clamp down instead of applying.
+        web.api_config({"piano_volume": 101})
+        self.assertEqual(web.load_config()["piano_volume"], 40)
+        web.api_config({"piano_volume": -5})
+        self.assertEqual(web.load_config()["piano_volume"], 0)
         with self.assertRaises(ValueError):
-            web.api_config({"piano_volume": 101})
+            web.api_config({"piano_volume": "loud"})
+        # Configs written before the cap existed are clamped on load too.
+        with open(web.CONFIG_PATH, "w", encoding="utf-8") as fh:
+            json.dump({"piano_volume": 100}, fh)
+        self.assertEqual(web.load_config()["piano_volume"], 40)
 
     def test_reset_defaults_restores_everything(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1258,6 +1308,13 @@ class ResetGateTests(unittest.TestCase):
                          ["connection", "up", "id", "Hackernet"])
         self.assertEqual(choose("Hackernet", ["Home"], "Home"),
                          ["device", "wifi", "connect", "Hackernet"])
+        # Profile/SSID with a trailing space ("Hackernet ") must match the
+        # stripped name but be passed to nmcli verbatim (ids are exact).
+        self.assertEqual(choose("Hackernet", ["Hackernet ", "Home"], "Home"),
+                         ["connection", "up", "id", "Hackernet "])
+        self.assertIsNone(choose("Hackernet", ["Hackernet "], "Hackernet "))
+        self.assertEqual(choose("Hackernet ", ["Hackernet"], "Home"),
+                         ["connection", "up", "id", "Hackernet"])
 
     def test_power_toggle_allowed_asymmetric(self):
         allowed = self.pad.power_toggle_allowed

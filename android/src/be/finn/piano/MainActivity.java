@@ -1409,7 +1409,8 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
         SeekBar seek = new SeekBar(this);
-        seek.setMax(kind == KIND_GAIN ? 60 : 100);
+        // Piano slider is hard-capped at 40% (matches the Pi-side cap).
+        seek.setMax(kind == KIND_GAIN ? 60 : (kind == KIND_PIANO ? 40 : 100));
         seek.setSplitTrack(false);
         seek.setPadding(dpi(4), 0, dpi(4), 0);
         seek.setProgressTintList(ColorStateList.valueOf(ACCENT));

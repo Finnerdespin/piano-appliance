@@ -34,6 +34,7 @@ from pad_config import (
     KEYMAP_PATH as PAD_KEYMAP_PATH,
     MAPPABLE_KEYS,
     MAX_CODE_LEN,
+    PIANO_VOLUME_MAX,
     MIN_CODE_LEN,
     POSITIONS as PAD_POSITIONS,
 )
@@ -117,7 +118,7 @@ DEFAULTS = {
     "display": "song",        # A49 OLED: "song" (now playing) or "off"
     "volume_mode": "master",  # pad +5%/−5% keys steer: master | piano | music
     "music_volume": 100,      # persisted music (ffplay) volume %
-    "piano_volume": 100,      # FluidSynth stream volume % (piano-only gain)
+    "piano_volume": PIANO_VOLUME_MAX,  # FluidSynth stream % (capped, see below)
     "power": "on",            # whole appliance: "on" | "off" (synth stopped)
     "instrument_preset": "Grand Piano",
 }
@@ -213,6 +214,19 @@ def userctl(*args, timeout=60):
     return run(["systemctl", "--user", *args], timeout=timeout)
 
 
+def _clamp_piano_volume(value, default=PIANO_VOLUME_MAX):
+    """Piano (FluidSynth stream) volume %, hard-capped at PIANO_VOLUME_MAX.
+
+    Tolerant variant for config loading: non-numeric values fall back to
+    the default instead of raising.
+    """
+    try:
+        vol = int(value)
+    except (TypeError, ValueError):
+        vol = default
+    return max(0, min(PIANO_VOLUME_MAX, vol))
+
+
 def load_config():
     cfg = dict(DEFAULTS)
     try:
@@ -229,6 +243,9 @@ def load_config():
         cfg["volume_mode"] = "master"
     if cfg.get("power") not in ("on", "off"):
         cfg["power"] = "on"
+    # Enforce the piano-volume cap even for configs written before it
+    # existed (in memory here; persisted on the next save_config).
+    cfg["piano_volume"] = _clamp_piano_volume(cfg.get("piano_volume"))
     stored = cfg.get("instrument_preset")
     if _preset_by_name(stored) is None:
         match = (re.fullmatch(r"Program (\d{1,3})", stored.strip())
@@ -565,6 +582,7 @@ def _set_fluidsynth_volume(pct):
     what the pad's piano volume steers — deliberately NOT the master sink,
     which would audibly move the music too.
     """
+    pct = _clamp_piano_volume(pct)
     try:
         rc, out, _ = run(["pactl", "-f", "json", "list", "sink-inputs"], timeout=3)
         if rc != 0:
@@ -627,10 +645,13 @@ def api_config(body):
         changed = True
 
     if "piano_volume" in body:
-        vol = int(body["piano_volume"])
-        if not 0 <= vol <= 100:
-            raise ValueError("volume must be 0..100")
-        cfg["piano_volume"] = vol
+        try:
+            vol = int(body["piano_volume"])
+        except (TypeError, ValueError):
+            raise ValueError("piano_volume must be a number") from None
+        # Hard cap: the piano stream can never exceed PIANO_VOLUME_MAX.
+        cfg["piano_volume"] = max(0, min(PIANO_VOLUME_MAX, vol))
+        vol = cfg["piano_volume"]
         applied = _set_fluidsynth_volume(vol)
         piano_volume_applied = applied
         changed = True
