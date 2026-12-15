@@ -117,10 +117,12 @@ upload and download.
 | `POST /api/instrument` | `{"preset": "Grand Piano"}` (a name from `GET /api/state`'s `instrument.presets`) or `{"program": 0-127}` — sets the channel-0 GM instrument and persists it. |
 | `POST /api/upload` | Soundfont upload (raw body + `X-Filename`). |
 | `GET /api/music` | Music library + playback snapshot. |
-| `POST /api/music` | `{"action": "play" \| "start" \| "next" \| "prev" \| "stop" \| "scan"}`, `{"action": "select" \| "delete", "id": N}`, `{"action": "shuffle", "value": true/false}` / `{"action": "repeat", "value": "off\|all\|one"}`, `{"action": "queue_add", "value": trackId}` / `{"action": "queue_remove", "value": position}` / `{"action": "queue_clear"}`, or `{"action": "seek", "value": seconds}` (also accepts `{"seconds": n}` / `{"percent": 0-100}`) |
+| `POST /api/music` | `{"action": "play" \| "start" \| "next" \| "prev" \| "stop" \| "scan"}`, `{"action": "select" \| "delete", "id": N}`, `{"action": "shuffle", "value": true/false}` / `{"action": "repeat", "value": "off\|all\|one"}`, `{"action": "queue_add", "value": trackId}` / `{"action": "queue_insert", "value": trackId}` / `{"action": "queue_move", "value": {"from": i, "to": j}}` / `{"action": "queue_save", "value": name?}` / `{"action": "queue_remove", "value": position}` / `{"action": "queue_clear"}`, or `{"action": "seek", "value": seconds}` (also accepts `{"seconds": n}` / `{"percent": 0-100}`) |
 | `GET /api/music/download?id=N` | Download a library track as the original file. |
 | `POST /api/music/upload` | Audio upload (raw body + `X-Filename`, max 200 MB). |
 | `GET /api/health` | Service states, pad connection, disk/CPU temp, track count, uptime. |
+| `GET /api/library-health` | Current library health-check job (`idle`/`running`/`done`, with the report fields once done). |
+| `POST /api/library-health` | Start a background library health check (ffprobe over the library); returns the job immediately. |
 | `GET /api/backup` | Configuration backup ZIP (config, keymap, lights, track list — PINs excluded). |
 | `GET /app/piano.apk` | The built phone app, for a cable-free install/update from the phone's browser. |
 | `POST /api/web-pin` | `{"pin": "1234"}` to set the optional panel PIN, or `{"reset": true}` to disable it. |
@@ -160,14 +162,40 @@ instead (never starting with the track that just finished) and repeat-one
 replays the current track.
 
 A **play-next queue** (web panel and phone app only) can be built with
-`queue_add` (track id, max 100), `queue_remove` (0-based position) and
-`queue_clear`; the snapshot carries it as `queue`/`queue_count`. The queue
-head plays next on auto-advance and on manual Next (consuming it), but
-on auto-advance repeat-one still wins — it replays the current track and
-leaves the queue untouched — and Prev never touches the queue. The library also **auto-rescans
+`queue_add` (track id, appended, max 100), `queue_insert` (track id, inserted
+at the head so it plays right after the current track), `queue_move`
+(`{"from": i, "to": j}`, the target is clamped after the item is popped),
+`queue_remove` (0-based position) and `queue_clear`; the snapshot carries it
+as `queue`/`queue_count`. The queue head plays next on auto-advance and on
+manual Next (consuming it), but on auto-advance repeat-one still wins — it
+replays the current track and leaves the queue untouched — and Prev never
+touches the queue. `queue_save` (optional folder name) copies the queued
+files into `~/.local/share/piano/music/saved-queues/<name>/` (those are real
+copies, so disk use doubles for the saved tracks) and rescans, so the saved
+folder appears as a playlist; a name that is already taken gets a `-2`,
+`-3`, … suffix, and with no name a timestamp folder is used.
+A **recently-played history** (snapshot `history`, most recent first, max 50)
+is recorded on real track starts — not on seeks — and persisted in the state
+file by path, so it survives restarts and rescans; click an entry in the
+panel to play it again. The library also **auto-rescans
 every 60 seconds**, so tracks added on USB or in the uploads folder appear
-without pressing Rescan (queue entries are remapped by path and dropped if
-their file vanished).
+without pressing Rescan (queue and history entries are remapped by path and
+dropped if their file vanished).
+
+**Loudness normalization:** the player measures each track once in the
+background with ffmpeg's `loudnorm` filter (target −16 LUFS) and caches the
+gain (clamped to ±12 dB, keyed by path+size+mtime) in
+`~/.local/share/piano/loudness.json`. The effective playback volume is the
+music volume × the track's loudness factor (× the 0.7 SFX duck factor while
+ducked), clamped to 0–150; unmeasured tracks play at the plain music volume.
+Set `PIANO_DISABLE_LOUDNORM=1` to turn the background analysis off. The
+snapshot reports how many tracks have been measured as `loudness_tracks`.
+
+**Library health check:** the Music card's **Check library** button starts a
+background job that probes every track with ffprobe and reports the track
+count, total duration/size, missing and corrupt files, and duplicate groups
+(same size and rounded duration). Progress is polled from
+`GET /api/library-health`; `POST /api/library-health` starts the job.
 
 The progress bar above the transport row is a scrubber: drag or tap it in
 the panel, or drag it in the phone app, to seek. Seeking restarts `ffplay` at
@@ -181,9 +209,11 @@ every explicit action. After a reboot, service restart or power cycle the
 library and position come back **paused** at the saved spot (never autoplay),
 so a power-on/resume continues where you left off.
 
-Click a track in the panel to expand three actions:
+Click a track in the panel to expand its actions:
 
 - **Jump to this song** — makes it current and plays it.
+- **Play next** — inserts it at the head of the play-next queue
+  (`queue_insert`); **Add to queue** appends it (`queue_add`).
 - **Download** — sends the original file with `Content-Disposition: attachment`,
   including Unicode filenames (RFC 5987). Downloads are looked up by track id,
   never by path, so only library files can be fetched.
@@ -346,6 +376,13 @@ press 23. (The panel's *WiFi hotspot* button still toggles the
 internet-less hotspot on `10.42.0.1`.) Note
 the Pi has one WiFi radio: starting the hotspot may drop a station
 connection (e.g. Hackernet) on the same interface.
+
+### Scheduled reboot
+
+The whole Pi reboots every day at **00:00** (`deploy/piano-reboot.timer`,
+`Persistent=false`, so a Pi that's off at midnight doesn't reboot again on
+morning boot). Self-update installs and enables the timer; check with
+`systemctl list-timers piano-reboot.timer`.
 
 ### Phone app
 

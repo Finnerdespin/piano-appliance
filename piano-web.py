@@ -17,6 +17,7 @@ import subprocess
 import threading
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
@@ -53,15 +54,15 @@ SERVICE = "piano.service"
 OUTPUT_MATCH = "Piano"
 MAX_UPLOAD = 512 * 1024 * 1024
 INSTRUMENT_PRESETS = [
-    {"name": "Grand Piano", "program": 0},
-    {"name": "Bright Piano", "program": 1},
-    {"name": "Electric Piano", "program": 4},
-    {"name": "Harpsichord", "program": 6},
-    {"name": "Drawbar Organ", "program": 16},
-    {"name": "Church Organ", "program": 19},
-    {"name": "Strings", "program": 48},
-    {"name": "Choir", "program": 52},
-    {"name": "Flute", "program": 73},
+    {"name": "Grand Piano", "program": 0, "volume": 100},
+    {"name": "Bright Piano", "program": 1, "volume": 95},
+    {"name": "Electric Piano", "program": 4, "volume": 90},
+    {"name": "Harpsichord", "program": 6, "volume": 85},
+    {"name": "Drawbar Organ", "program": 16, "volume": 85},
+    {"name": "Church Organ", "program": 19, "volume": 80},
+    {"name": "Strings", "program": 48, "volume": 95},
+    {"name": "Choir", "program": 52, "volume": 90},
+    {"name": "Flute", "program": 73, "volume": 115},
 ]
 
 
@@ -93,15 +94,17 @@ def _instrument_state(cfg=None):
     preset = _preset_by_name(stored)
     if preset is not None:
         current, program = preset["name"], preset["program"]
+        volume = preset.get("volume", 100)
     else:
         match = (re.fullmatch(r"Program (\d{1,3})", stored.strip())
                  if isinstance(stored, str) else None)
         if match and 0 <= int(match.group(1)) <= 127:
             program = int(match.group(1))
             current = f"Program {program}"
+            volume = 100          # raw program mode: no preset trim
         else:
-            current, program = "Grand Piano", 0
-    return {"current": current, "program": program,
+            current, program, volume = "Grand Piano", 0, 100
+    return {"current": current, "program": program, "volume": volume,
             "presets": [dict(p) for p in INSTRUMENT_PRESETS]}
 
 
@@ -132,6 +135,10 @@ except Exception:
 # Music was playing when the appliance was last switched off (only then is
 # it resumed on power-on).  Module global, set/cleared by api_power().
 _power_was_playing = False
+_health_job = {"status": "idle", "started_at": None, "finished_at": None}
+_health_lock = threading.Lock()
+_health_thread = None
+_library_health_thread = None
 SELFUPDATE_PATH = os.environ.get("PIANO_SELFUPDATE", "/usr/local/bin/piano-selfupdate")
 WIFI_HELPER_PATH = os.environ.get("PIANO_WIFI_HELPER",
                                   "/usr/local/bin/piano-wifi-hotspot")
@@ -434,9 +441,13 @@ def _reapply_instrument_later():
     def _later():
         try:
             time.sleep(1.5)
-            program = _instrument_state()["program"]
+            state = _instrument_state()
+            program = state["program"]
+            volume = state.get("volume", 100)
             send_midi(mido.Message("program_change", program=program,
                                    channel=0))
+            send_midi(mido.Message("control_change", control=7,
+                                   value=int(volume), channel=0))
         except Exception:                    # noqa: BLE001 - best effort
             pass
     threading.Thread(target=_later, daemon=True).start()
@@ -632,8 +643,15 @@ def api_midi(body):
         control = int(body.get("control", 1))
         if not 0 <= control <= 127:
             raise ValueError("bad control")
+        # CC value may be given as "value" (preferred) or legacy "velocity".
+        cc_value = body.get("value", velocity)
+        try:
+            cc_value = int(cc_value)
+        except (TypeError, ValueError):
+            raise ValueError("bad control value") from None
+        cc_value = max(0, min(127, cc_value))
         msg = mido.Message("control_change", control=control,
-                           value=velocity, channel=channel)
+                           value=cc_value, channel=channel)
     elif kind == "program_change":
         program = int(body.get("program", 0))
         if not 0 <= program <= 127:
@@ -661,6 +679,7 @@ def api_instrument(body=None):
             raise ValueError(f"unknown preset: {body['preset']!r}")
         program = preset["program"]
         name = preset["name"]
+        volume = preset.get("volume", 100)
     elif body.get("program") is not None:
         if isinstance(body["program"], bool):
             raise ValueError("program must be a number 0-127")
@@ -672,9 +691,14 @@ def api_instrument(body=None):
             raise ValueError("program must be a number 0-127")
         matched = _preset_by_program(program)
         name = matched["name"] if matched else f"Program {program}"
+        # A program matching a preset keeps that preset's trim; a truly
+        # raw program uses volume 100.
+        volume = matched.get("volume", 100) if matched else 100
     else:
         raise ValueError('preset or program required')
     api_midi({"type": "program_change", "program": program, "channel": 0})
+    api_midi({"type": "control_change", "control": 7, "value": volume,
+              "velocity": volume, "channel": 0})
     cfg = load_config()
     cfg["instrument_preset"] = name
     save_config(cfg)
@@ -760,12 +784,15 @@ def api_music(body):
     action = str(body.get("action", ""))
     if action in ("select", "delete"):
         return _player.handle(action, body.get("id"))
-    if action == "queue_add":
+    if action in ("queue_add", "queue_insert"):
         return _player.handle(
             action, value=body.get("value", body.get("id")))
     if action in ("shuffle", "repeat", "volume", "playlist", "seek",
-                  "queue_remove"):
-        result = _player.handle(action, value=body.get("value"))
+                  "queue_remove", "queue_move", "queue_save"):
+        value = body.get("value")
+        if action == "queue_save" and value is None and "name" in body:
+            value = body.get("name")
+        result = _player.handle(action, value=value)
         if action == "volume":
             cfg = load_config()
             cfg["music_volume"] = result.get("volume", cfg.get("music_volume", 100))
@@ -822,6 +849,207 @@ def api_music_upload(handler):
     name = os.path.basename(handler.headers.get("X-Filename", ""))
     length = int(handler.headers.get("Content-Length", "0"))
     return _player.save_upload_stream(name, handler.rfile, length)
+
+
+# --------------------------------------------------------------------------- #
+# library health check
+# --------------------------------------------------------------------------- #
+def _library_health_report(entries):
+    """Summarise probed library entries (pure helper).
+
+    entries are dicts {path, name, size, duration, exists, probe_ok}.
+    Missing files are not also corrupt; corrupt means the file exists but
+    failed probing or has no positive duration.  Duplicates are grouped by
+    (size, round(duration)) -- same size and (rounded) length -- with more
+    than one path.
+    """
+    entries = list(entries or [])
+    total_tracks = len(entries)
+    total_duration = 0.0
+    total_size = 0
+    missing = []
+    corrupt = []
+    groups = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        path = entry.get("path") or ""
+        size = entry.get("size")
+        try:
+            size_val = int(float(size)) if size is not None else 0
+        except (TypeError, ValueError):
+            size_val = 0
+        if size_val < 0:
+            size_val = 0
+        duration = entry.get("duration")
+        try:
+            duration_val = float(duration) if duration is not None else None
+        except (TypeError, ValueError):
+            duration_val = None
+        exists = entry.get("exists", True)
+        if exists is None:
+            exists = True
+        # probe_ok defaults to True when absent (entries built by
+        # _probe_track always carry it).
+        probe_ok = entry.get("probe_ok", True)
+        total_size += size_val
+        if duration_val is not None and duration_val > 0:
+            total_duration += duration_val
+        if not exists:
+            if path:
+                missing.append(path)
+            continue
+        if not probe_ok or duration_val is None or duration_val <= 0:
+            if path:
+                corrupt.append(path)
+            continue
+        if size_val > 0 and path:
+            key = (size_val, round(duration_val))
+            groups.setdefault(key, []).append(path)
+    duplicates = []
+    for (size_val, duration_key), paths in groups.items():
+        if len(paths) > 1 and size_val > 0:
+            duplicates.append({
+                "size": size_val,
+                "duration_s": round(float(duration_key), 1),
+                "paths": list(paths),
+            })
+    duplicates.sort(key=lambda d: (-d["size"], d["duration_s"]))
+    duplicates = duplicates[:50]
+    return {
+        "total_tracks": total_tracks,
+        "total_duration_s": round(total_duration, 1),
+        "total_size_bytes": total_size,
+        "missing": missing,
+        "corrupt": corrupt,
+        "duplicates": duplicates,
+    }
+
+
+def _probe_track(path):
+    """Probe one file: (exists, size, duration, ok) via ffprobe."""
+    if not path or not os.path.isfile(path):
+        return (False, 0, None, False)
+    try:
+        size = int(os.path.getsize(path))
+    except OSError:
+        size = 0
+    rc, out, _ = run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration,size",
+         "-of", "json", path], timeout=8)
+    duration = None
+    probed_size = size
+    ok = False
+    if rc == 0 and out:
+        try:
+            data = json.loads(out)
+            fmt = data.get("format") or {}
+            if fmt.get("size") is not None:
+                probed_size = int(float(fmt["size"]))
+            if fmt.get("duration") is not None:
+                duration = float(fmt["duration"])
+            ok = duration is not None and duration > 0
+        except (TypeError, ValueError):
+            duration = None
+            ok = False
+    return (True, probed_size, duration, ok)
+
+
+def _health_job_snapshot():
+    with _health_lock:
+        job = dict(_health_job)
+        if isinstance(job.get("report"), dict):
+            job["report"] = dict(job["report"])
+    return job
+
+
+def _run_library_health_job():
+    global _health_thread, _library_health_thread
+    try:
+        try:
+            snap = _player.snapshot()
+            tracks = snap.get("tracks", []) if isinstance(snap, dict) else []
+        except Exception:                        # noqa: BLE001
+            tracks = []
+        if not isinstance(tracks, list):
+            tracks = []
+
+        def probe_one(track):
+            path = track.get("path", "") if isinstance(track, dict) else ""
+            exists, size, duration, ok = _probe_track(path)
+            return {
+                "path": path,
+                "name": (track.get("name") if isinstance(track, dict) else None)
+                        or os.path.basename(path or ""),
+                "size": size,
+                "duration": duration,
+                "exists": exists,
+                "probe_ok": ok,
+            }
+
+        if tracks:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                entries = list(pool.map(probe_one, tracks))
+        else:
+            entries = []
+        report = _library_health_report(entries)
+        with _health_lock:
+            _health_job.update(report)
+            _health_job["report"] = report
+            _health_job["status"] = "done"
+            _health_job["finished_at"] = time.time()
+            _health_job["ok"] = True
+    except Exception as exc:                    # noqa: BLE001
+        with _health_lock:
+            _health_job["status"] = "done"
+            _health_job["finished_at"] = time.time()
+            _health_job["error"] = str(exc)
+    finally:
+        _health_thread = None
+        _library_health_thread = None
+
+
+# Alias with a more explicit name.
+_library_health_worker = _run_library_health_job
+
+
+def api_library_health_start():
+    """Start a library-health job (POST /api/library-health)."""
+    global _health_thread, _library_health_thread
+    with _health_lock:
+        if _health_job.get("status") == "running":
+            return _health_job_snapshot_inner()
+        _health_job.update({
+            "status": "running",
+            "started_at": time.time(),
+            "finished_at": None,
+        })
+        _health_job.pop("error", None)
+    thread = threading.Thread(target=_run_library_health_job, daemon=True)
+    _health_thread = thread
+    _library_health_thread = thread
+    thread.start()
+    return _health_job_snapshot()
+
+
+def _health_job_snapshot_inner():
+    job = dict(_health_job)
+    if isinstance(job.get("report"), dict):
+        job["report"] = dict(job["report"])
+    return job
+
+
+def api_library_health_status():
+    """Current library-health job (GET /api/library-health)."""
+    return _health_job_snapshot()
+
+
+def api_library_health():
+    return api_library_health_status()
+
+
+api_library_health_get = api_library_health_status
+api_start_library_health = api_library_health_start
 
 
 # --------------------------------------------------------------------------- #
@@ -1215,6 +1443,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(api_health())
             except Exception as exc:        # noqa: BLE001
                 self._json({"error": str(exc)}, 500)
+        elif self.path == "/api/library-health":
+            try:
+                self._json(api_library_health_status())
+            except Exception as exc:        # noqa: BLE001
+                self._json({"error": str(exc)}, 500)
         elif self.path.startswith("/api/backup"):
             if require_pin(self):
                 api_backup(self)
@@ -1263,6 +1496,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(api_wifi())
             elif self.path == "/api/reset":
                 self._json(api_reset_defaults())
+            elif self.path == "/api/library-health":
+                self._json(api_library_health_start())
             else:
                 self._json({"error": "not found"}, 404)
         except ValueError as exc:
@@ -1467,7 +1702,31 @@ PAGE = r"""<!doctype html>
            oninput="if (musicState) renderMusic(musicState)">
     <div class="hint" id="music-upnext" style="margin:0 0 8px"></div>
     <div class="sf" id="music-list" style="max-height:220px"></div>
-    <div class="hint">Click a track to jump to it, download it or delete it. Playback mixes with the piano; USB media are scanned on Rescan.</div>
+    <div style="margin-top:14px">
+      <div class="flexline" style="margin-bottom:8px">
+        <div style="font-size:13px">Queue</div>
+        <span>
+          <button onclick="saveQueue()">Save queue</button>
+          <button onclick="musicAction('queue_clear')">Clear queue</button>
+        </span>
+      </div>
+      <div id="music-queue-list"></div>
+      <div id="music-queue" style="display:none"></div>
+    </div>
+    <div style="margin-top:14px">
+      <div style="font-size:13px; margin-bottom:8px">Recently played</div>
+      <div id="music-history-list"></div>
+      <div id="music-history" style="display:none"></div>
+    </div>
+    <div style="margin-top:14px">
+      <div class="row">
+        <button onclick="startLibraryHealth()">Check library</button>
+        <span class="hint" id="library-health-status" style="margin:0"></span>
+      </div>
+      <div id="library-health" class="hint" style="margin:6px 0 0"></div>
+      <pre class="log" id="library-health-details" style="display:none; margin-top:8px; max-height:180px"></pre>
+    </div>
+    <div class="hint">Click a track to jump to it, queue it, download it or delete it. Playback mixes with the piano; USB media are scanned on Rescan.</div>
   </div>
 
   <div class="card" style="margin-top:16px">
@@ -1948,6 +2207,7 @@ function renderMusic(s) {
     if (document.activeElement !== plSel) plSel.value = want;
   }
 
+  renderQueueHistory(s);
   const tracks = (s && s.tracks) || [];
   if (!tracks.length) {
     $('music-list').innerHTML = '<div class="hint">No music files found. Upload audio or insert a USB stick and press Rescan.</div>';
@@ -1972,16 +2232,138 @@ function renderMusic(s) {
       + (cur ? ' border-color:#2c5a48; background:#182b24;' : '');
     const actions = open ? `<div class="row" style="padding:0 10px 10px 10px; gap:8px">
         <button class="primary" onclick="event.stopPropagation(); jumpToTrack(${t.id})">Jump to this song</button>
+        <button onclick="event.stopPropagation(); musicAction('queue_insert', ${t.id})">Play next</button>
+        <button onclick="event.stopPropagation(); musicAction('queue_add', ${t.id})">Add to queue</button>
         <button onclick="event.stopPropagation(); downloadTrack(${t.id})">Download</button>
         <button class="danger" onclick="event.stopPropagation(); deleteTrack(${t.id})">Delete</button>
       </div>` : '';
     return `<div style="margin-bottom:6px">
-      <div class="pill" style="${style}" onclick="toggleTrackActions(${t.id})" title="Click for play / download / delete">
+      <div class="pill" style="${style}" onclick="toggleTrackActions(${t.id})" title="Click for play / queue / download / delete">
         <span style="flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${prefix}${esc(t.name)}</span>
         <small style="color:var(--muted); margin-left:10px">${esc(t.source)}</small>
       </div>${actions}
     </div>`;
   }).join('');
+}
+
+function renderQueueHistory(s) {
+  const qEl = $('music-queue-list');
+  if (qEl) {
+    const queue = (s && s.queue) || [];
+    if (!queue.length) {
+      qEl.innerHTML = '<div class="hint">Queue is empty.</div>';
+    } else {
+      qEl.innerHTML = queue.map((item, i) => `
+        <div class="row" style="margin-bottom:6px">
+          <span style="flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${i + 1}. ${esc(item.name || item.id)}</span>
+          <button onclick="event.stopPropagation(); moveQueueItem(${i}, ${i - 1})" ${i === 0 ? 'disabled' : ''} title="Move up">&#8593;</button>
+          <button onclick="event.stopPropagation(); moveQueueItem(${i}, ${i + 1})" ${i === queue.length - 1 ? 'disabled' : ''} title="Move down">&#8595;</button>
+          <button onclick="event.stopPropagation(); musicAction('queue_remove', ${i})">Remove</button>
+        </div>`).join('');
+    }
+  }
+  const hEl = $('music-history-list');
+  if (hEl) {
+    const history = (s && s.history) || [];
+    if (!history.length) {
+      hEl.innerHTML = '<div class="hint">Nothing played yet.</div>';
+    } else {
+      hEl.innerHTML = history.map(item => `
+        <div class="row" style="margin-bottom:6px">
+          <button style="flex:1; text-align:left" onclick="jumpToTrack(${item.id})">${esc(item.name || item.id)}</button>
+        </div>`).join('');
+    }
+  }
+}
+
+async function moveQueueItem(from, to) {
+  musicAction('queue_move', {from, to});
+}
+
+async function saveQueue() {
+  const name = prompt('Save queue as (folder name, blank for a timestamp):');
+  if (name === null) return;
+  try {
+    const r = await api('/api/music', {action: 'queue_save', value: name});
+    if (r && r.folder) {
+      toast('Saved queue to ' + r.folder + ' (' + (r.count || 0) + ' tracks)');
+    } else {
+      toast('Queue saved');
+    }
+    if (r) renderMusic(r);
+  } catch (e) { toast(e.message, true); }
+}
+
+let libraryHealthTimer = null;
+function fmtLibraryDuration(sec) {
+  sec = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), ss = sec % 60;
+  return h ? (h + ':' + String(m).padStart(2, '0')) : fmtTime(sec);
+}
+function renderLibraryHealth(job) {
+  const statusEl = $('library-health-status');
+  const countEl = $('library-health');
+  const detailsEl = $('library-health-details');
+  if (!statusEl || !countEl || !detailsEl) return;
+  if (!job) { statusEl.textContent = ''; return; }
+  if (job.status === 'idle') {
+    statusEl.textContent = 'Library not checked yet.';
+    detailsEl.style.display = 'none';
+    detailsEl.textContent = '';
+    return;
+  }
+  if (job.status === 'running') {
+    statusEl.textContent = 'Checking library…';
+    return;
+  }
+  if (job.status === 'done') {
+    const dups = job.duplicates || [];
+    const corrupt = job.corrupt || [];
+    const missing = job.missing || [];
+    statusEl.textContent = 'Library check complete.';
+    countEl.textContent = 'Tracks: ' + (job.total_tracks || 0)
+      + ' · Total time: ' + fmtLibraryDuration(job.total_duration_s)
+      + ' · Duplicates: ' + dups.length
+      + ' · Corrupt: ' + corrupt.length
+      + ' · Missing: ' + missing.length;
+    const lines = [];
+    dups.slice(0, 20).forEach(d => {
+      lines.push('Duplicate (' + d.size + ' bytes, ' + fmtLibraryDuration(d.duration_s) + '):');
+      (d.paths || []).slice(0, 10).forEach(p => lines.push('  ' + p));
+    });
+    if (dups.length > 20) lines.push('… and ' + (dups.length - 20) + ' more duplicate groups');
+    corrupt.slice(0, 20).forEach(p => lines.push('Corrupt: ' + p));
+    if (corrupt.length > 20) lines.push('… and ' + (corrupt.length - 20) + ' more corrupt files');
+    missing.slice(0, 20).forEach(p => lines.push('Missing: ' + p));
+    if (missing.length > 20) lines.push('… and ' + (missing.length - 20) + ' more missing files');
+    if (job.error) lines.push('Error: ' + job.error);
+    detailsEl.textContent = lines.join('\n');
+    detailsEl.style.display = lines.length ? '' : 'none';
+  }
+}
+async function pollLibraryHealth() {
+  try {
+    const job = await api('/api/library-health');
+    renderLibraryHealth(job);
+    if (job.status === 'running') {
+      libraryHealthTimer = setTimeout(pollLibraryHealth, 2000);
+    } else {
+      libraryHealthTimer = null;
+    }
+  } catch (e) {
+    libraryHealthTimer = null;
+    toast(e.message, true);
+  }
+}
+async function startLibraryHealth() {
+  try {
+    const job = await api('/api/library-health', {});
+    renderLibraryHealth(job);
+    if (job.status === 'running') {
+      if (libraryHealthTimer) clearTimeout(libraryHealthTimer);
+      libraryHealthTimer = setTimeout(pollLibraryHealth, 2000);
+    }
+  } catch (e) { toast(e.message, true); }
 }
 
 function trackById(id) {

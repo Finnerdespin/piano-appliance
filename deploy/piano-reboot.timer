@@ -1,0 +1,10 @@
+[Unit]
+Description=Reboot the piano Pi every day at 00:00
+
+[Timer]
+OnCalendar=*-*-* 00:00:00
+Persistent=false
+Unit=piano-reboot.service
+
+[Install]
+WantedBy=timers.target

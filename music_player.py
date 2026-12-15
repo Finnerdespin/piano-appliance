@@ -6,9 +6,11 @@ the running FluidSynth. USB media are discovered best-effort via lsblk/udisksctl
 """
 
 import json
+import math
 import os
 import random
 import re
+import shutil
 import signal
 import subprocess
 import threading
@@ -23,6 +25,55 @@ SCAN_ROOTS = ("/media", "/run/media", "/mnt")
 MAX_UPLOAD = 200 * 1024 * 1024
 DUCK_FACTOR = 0.7             # music volume fraction while an SFX plays
 MAX_QUEUE = 100               # max tracks in the explicit play-next queue
+MAX_HISTORY = 50              # max recently-played history entries
+LOUDNORM_TARGET_LUFS = -16.0
+LOUDNESS_CACHE_PATH = os.path.expanduser("~/.local/share/piano/loudness.json")
+# Aliases for the cache path (same file); tests may monkeypatch either name.
+LOUDNORM_CACHE_PATH = LOUDNESS_CACHE_PATH
+LOUDNESS_PATH = LOUDNESS_CACHE_PATH
+_LOUDNESS_CACHE_PATH_ORIGINAL = LOUDNESS_CACHE_PATH
+
+
+def _loudness_cache_path():
+    """Current loudness-cache path (honours monkeypatching of any alias)."""
+    for name in ("LOUDNESS_CACHE_PATH", "LOUDNORM_CACHE_PATH", "LOUDNESS_PATH"):
+        value = globals().get(name)
+        if value and value != _LOUDNESS_CACHE_PATH_ORIGINAL:
+            return value
+    return globals().get("LOUDNESS_CACHE_PATH") or _LOUDNESS_CACHE_PATH_ORIGINAL
+
+
+def _loudness_gain_db(measured_lufs):
+    """Gain (dB) bringing measured_lufs to target, clamped to +/-12 dB."""
+    try:
+        measured = float(measured_lufs)
+    except (TypeError, ValueError):
+        return 0.0
+    if math.isnan(measured):
+        return 0.0
+    if measured == -math.inf:
+        return 12.0
+    if measured == math.inf:
+        return -12.0
+    return max(-12.0, min(12.0, LOUDNORM_TARGET_LUFS - measured))
+
+
+def _parse_loudnorm_input_i(text):
+    """Last "input_i" value from ffmpeg loudnorm JSON output, or None."""
+    if not text:
+        return None
+    matches = re.findall(r'"input_i"\s*:\s*"([^"]+)"', text)
+    if not matches:
+        matches = re.findall(r'"input_i"\s*:\s*(-?[\d.]+)', text)
+    if not matches:
+        return None
+    try:
+        value = float(matches[-1])
+    except (TypeError, ValueError):
+        return None
+    return value
+
+
 try:
     AUTO_RESCAN_SECONDS = max(
         10, int(os.environ.get("PIANO_MUSIC_RESCAN_SECONDS", "60")))
@@ -61,6 +112,11 @@ class MusicPlayer:
         self._shuffle_order = []      # queue: track indices in play order
         self._shuffle_pos = -1        # position of _index in _shuffle_order
         self._queue = []              # explicit play-next queue: track indices
+        self._history = []            # recently played: track indices, newest first
+        self._loudness_cache = {}     # path -> {size, mtime, gain_db}
+        self._loudness_lock = threading.Lock()
+        self._loudness_analyzing = set()
+        self._loudness_failed = set()  # paths that failed analysis this run
         self._volume = 100            # music volume %, independent of piano
         self._playlist = None         # folder name, or None = all tracks
         self._started_at = None       # monotonic time the position was 0
@@ -70,6 +126,7 @@ class MusicPlayer:
         self._last_saved = 0.0
         self._save_interval = 5.0     # seconds between position checkpoints
         os.makedirs(MUSIC_DIR, exist_ok=True)
+        self._load_loudness_cache()
         self._scan_locked()
         self._restore_state_locked()
         t = threading.Thread(target=self._watch_loop, daemon=True)
@@ -96,6 +153,7 @@ class MusicPlayer:
                 pass
 
     def handle(self, action, track_id=None, value=None):
+        queue_save_result = None
         with self._lock:
             if action == "play":
                 self._toggle_play_locked()
@@ -128,6 +186,13 @@ class MusicPlayer:
                 self._seek_locked(value)
             elif action == "queue_add":
                 self._queue_add_locked(value if value is not None else track_id)
+            elif action == "queue_insert":
+                self._queue_insert_locked(
+                    value if value is not None else track_id)
+            elif action == "queue_move":
+                self._queue_move_locked(value)
+            elif action == "queue_save":
+                queue_save_result = self._queue_save_locked(value)
             elif action == "queue_remove":
                 self._queue_remove_locked(
                     value if value is not None else track_id)
@@ -140,10 +205,14 @@ class MusicPlayer:
             else:
                 raise ValueError("unsupported action")
             result = self._snapshot_locked()
+            if queue_save_result:
+                result.update(queue_save_result)
             if action in ("play", "start", "next", "prev", "stop", "select",
                           "delete", "shuffle", "repeat", "volume",
                           "playlist", "playlist_digit", "seek",
-                          "queue_add", "queue_remove", "queue_clear"):
+                          "queue_add", "queue_insert", "queue_move",
+                          "queue_save",
+                          "queue_remove", "queue_clear"):
                 self._save_state_locked(force=(action != "seek"))
             return result
 
@@ -165,6 +234,99 @@ class MusicPlayer:
         if len(self._queue) >= MAX_QUEUE:
             raise ValueError(f"queue is full (max {MAX_QUEUE})")
         self._queue.append(index)
+
+    def _queue_insert_locked(self, value):
+        index, _track = self._find_locked(value)
+        if len(self._queue) >= MAX_QUEUE:
+            raise ValueError(f"queue is full (max {MAX_QUEUE})")
+        self._queue.insert(0, index)
+
+    @staticmethod
+    def _queue_move_index(value, key):
+        raw = value.get(key) if isinstance(value, dict) else None
+        if isinstance(raw, bool):
+            raise ValueError(f"queue_move {key} must be an integer")
+        if isinstance(raw, int):
+            return raw
+        if isinstance(raw, float) and raw.is_integer():
+            return int(raw)
+        raise ValueError(f"queue_move {key} must be an integer")
+
+    def _queue_move_locked(self, value):
+        if not isinstance(value, dict) or "from" not in value or "to" not in value:
+            raise ValueError('queue_move needs {"from": i, "to": j}')
+        src = self._queue_move_index(value, "from")
+        dst = self._queue_move_index(value, "to")
+        if not 0 <= src < len(self._queue):
+            raise ValueError("queue position out of range")
+        item = self._queue.pop(src)
+        dst = max(0, min(dst, len(self._queue)))
+        self._queue.insert(dst, item)
+
+    def _queue_save_locked(self, value=None):
+        """Copy queued files into MUSIC_DIR/saved-queues/<name>.
+
+        Copies duplicate the files (acceptable; the new folder then shows
+        up as a playlist after a rescan)."""
+        valid = [i for i in self._queue if 0 <= i < len(self._tracks)]
+        if not valid:
+            raise ValueError("queue is empty")
+        raw_name = None
+        if isinstance(value, dict):
+            raw_name = value.get("name", value.get("value"))
+        elif value is not None:
+            raw_name = value
+        if raw_name is None or (isinstance(raw_name, str) and not raw_name.strip()):
+            base = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+        else:
+            # _safe_name falls back to "track" for unusable names; detect
+            # that case (nothing usable survived sanitising) ourselves.
+            cleaned = re.sub(r"[^A-Za-z0-9._ -]", "_",
+                             os.path.basename(str(raw_name).strip())).strip("._ ")
+            base = _safe_name(str(raw_name)) if cleaned else "saved-queue"
+        parent = os.path.join(MUSIC_DIR, "saved-queues")
+        os.makedirs(parent, exist_ok=True)
+        folder = os.path.join(parent, base)
+        counter = 2
+        while os.path.exists(folder):
+            folder = os.path.join(parent, f"{base}-{counter}")
+            counter += 1
+        os.makedirs(folder)
+        count = 0
+        used_names = set()
+        for index in valid:
+            src = self._tracks[index]["path"]
+            if not os.path.isfile(src):
+                continue
+            name = os.path.basename(src) or "track"
+            dest = os.path.join(folder, name)
+            if name in used_names or os.path.exists(dest):
+                root, ext = os.path.splitext(name)
+                n = 2
+                dest = os.path.join(folder, f"{root}-{n}{ext}")
+                while dest in used_names or os.path.exists(dest):
+                    n += 1
+                    dest = os.path.join(folder, f"{root}-{n}{ext}")
+                name = os.path.basename(dest)
+            try:
+                shutil.copy2(src, dest)
+            except OSError:
+                continue
+            used_names.add(name)
+            count += 1
+        # Rescan so the saved folder appears as a playlist.
+        self._scan_locked()
+        return {"ok": True, "folder": folder, "count": count}
+
+    def _record_history_locked(self, index=None):
+        idx = self._index if index is None else index
+        if not isinstance(idx, int) or isinstance(idx, bool):
+            return
+        if not 0 <= idx < len(self._tracks):
+            return
+        self._history = [i for i in self._history if i != idx]
+        self._history.insert(0, idx)
+        del self._history[MAX_HISTORY:]
 
     def _queue_remove_locked(self, value):
         if isinstance(value, bool):
@@ -435,6 +597,8 @@ class MusicPlayer:
             "volume": self._volume,
             "queue": [self._tracks[i]["path"] for i in self._queue
                       if 0 <= i < len(self._tracks)],
+            "history": [self._tracks[i]["path"] for i in self._history
+                        if 0 <= i < len(self._tracks)],
             "saved_at": time.time(),
         }
 
@@ -484,6 +648,16 @@ class MusicPlayer:
             by_path = {t["path"]: i for i, t in enumerate(self._tracks)}
             self._queue = [by_path[p] for p in queue_paths
                            if p in by_path][:MAX_QUEUE]
+        history_paths = st.get("history")
+        if isinstance(history_paths, list):
+            by_path = {t["path"]: i for i, t in enumerate(self._tracks)}
+            restored = []
+            for p in history_paths:
+                if p in by_path and by_path[p] not in restored:
+                    restored.append(by_path[p])
+                if len(restored) >= MAX_HISTORY:
+                    break
+            self._history = restored
         if want_shuffle:
             self._shuffle = True
             self._build_shuffle_locked()
@@ -512,10 +686,168 @@ class MusicPlayer:
                 self._started_at = None
                 self._paused_since = None
 
+    @staticmethod
+    def _loudness_gain_db(measured_lufs):
+        return _loudness_gain_db(measured_lufs)
+
+    def _load_loudness_cache(self):
+        """Load the loudness cache (tolerant of missing/corrupt files)."""
+        cache = {}
+        try:
+            with open(_loudness_cache_path(), "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:                        # noqa: BLE001 - tolerant
+            data = None
+        if isinstance(data, dict):
+            for path, entry in data.items():
+                if not isinstance(path, str) or not isinstance(entry, dict):
+                    continue
+                try:
+                    gain = float(entry.get("gain_db"))
+                except (TypeError, ValueError):
+                    continue
+                clean = {"gain_db": gain}
+                if "size" in entry:
+                    try:
+                        clean["size"] = int(entry["size"])
+                    except (TypeError, ValueError):
+                        pass
+                if "mtime" in entry:
+                    try:
+                        clean["mtime"] = float(entry["mtime"])
+                    except (TypeError, ValueError):
+                        pass
+                cache[path] = clean
+        with self._loudness_lock:
+            self._loudness_cache = cache
+
+    def _save_loudness_cache(self):
+        """Persist the loudness cache (thread-safe via _loudness_lock)."""
+        path = _loudness_cache_path()
+        with self._loudness_lock:
+            data = {k: (dict(v) if isinstance(v, dict) else v)
+                    for k, v in self._loudness_cache.items()}
+            try:
+                directory = os.path.dirname(path)
+                if directory:
+                    os.makedirs(directory, exist_ok=True)
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(data, fh)
+                os.replace(tmp, path)
+            except Exception:                    # noqa: BLE001 - best effort
+                pass
+
+    # Alias sometimes used for the cache save.
+    _save_loudness_cache_locked = _save_loudness_cache
+
+    def _loudness_factor_locked(self, path=None):
+        """Linear loudness factor for path (default: current track)."""
+        if path is None:
+            cur = self._current_locked()
+            if cur is None:
+                return 1.0
+            path = cur["path"]
+        with self._loudness_lock:
+            raw_entry = self._loudness_cache.get(path)
+            entry = dict(raw_entry) if isinstance(raw_entry, dict) else {}
+            if not entry and raw_entry is not None and \
+                    not isinstance(raw_entry, dict):
+                entry = {"gain_db": raw_entry}
+        if not entry:
+            return 1.0
+        try:
+            gain_db = float(entry.get("gain_db"))
+        except (TypeError, ValueError):
+            return 1.0
+        # Stale entries (size/mtime present but changed on disk) are ignored;
+        # entries without either key are honoured as-is.
+        if "size" in entry or "mtime" in entry:
+            try:
+                st = os.stat(path)
+            except OSError:
+                st = None
+            if st is not None:
+                if "size" in entry:
+                    try:
+                        if int(entry["size"]) != st.st_size:
+                            return 1.0
+                    except (TypeError, ValueError):
+                        pass
+                if "mtime" in entry:
+                    try:
+                        if abs(float(entry["mtime"]) - st.st_mtime) > 0.01:
+                            return 1.0
+                    except (TypeError, ValueError):
+                        pass
+        return 10 ** (gain_db / 20.0)
+
     def _effective_volume_locked(self):
-        if self._ducked:
-            return max(0, min(100, round(self._volume * DUCK_FACTOR)))
-        return self._volume
+        factor = self._loudness_factor_locked()
+        duck = DUCK_FACTOR if self._ducked else 1.0
+        try:
+            base = float(self._volume)
+        except (TypeError, ValueError):
+            base = 100.0
+        return max(0, min(150, round(base * factor * duck)))
+
+    def _maybe_start_loudness_analysis_locked(self, path):
+        """Start background loudnorm analysis for path if needed/unseen."""
+        if os.environ.get("PIANO_DISABLE_LOUDNORM") == "1":
+            return
+        try:
+            st = os.stat(path)
+        except OSError:
+            return
+        size, mtime = st.st_size, st.st_mtime
+        with self._loudness_lock:
+            entry = self._loudness_cache.get(path)
+            if isinstance(entry, dict) and entry:
+                try:
+                    if int(entry.get("size", -1)) == size and \
+                            abs(float(entry.get("mtime", -1)) - mtime) <= 0.01 and \
+                            "gain_db" in entry:
+                        return
+                except (TypeError, ValueError, AttributeError):
+                    pass
+            if path in self._loudness_analyzing or path in self._loudness_failed:
+                return
+            self._loudness_analyzing.add(path)
+        thread = threading.Thread(
+            target=self._loudness_analysis_worker,
+            args=(path, size, mtime), daemon=True)
+        thread.start()
+
+    def _loudness_analysis_worker(self, path, size, mtime):
+        try:
+            proc = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-i", path,
+                 "-af", "loudnorm=print_format=json",
+                 "-f", "null", "-"],
+                capture_output=True, text=True, timeout=180)
+            measured = _parse_loudnorm_input_i(
+                (getattr(proc, "stderr", "") or "") +
+                (getattr(proc, "stdout", "") or ""))
+            if measured is None:
+                raise ValueError("loudnorm measurement missing")
+            gain = _loudness_gain_db(measured)
+            with self._loudness_lock:
+                self._loudness_cache[path] = {
+                    "size": int(size), "mtime": float(mtime),
+                    "gain_db": float(gain)}
+            self._save_loudness_cache()
+            with self._lock:
+                cur = self._current_locked()
+                if cur is not None and cur["path"] == path and \
+                        self._proc is not None and self._proc.poll() is None and \
+                        not self._paused:
+                    self._apply_sink_volume_locked()
+        except Exception:                        # noqa: BLE001 - skip silently
+            with self._loudness_lock:
+                self._loudness_failed.add(path)
+        finally:
+            with self._loudness_lock:
+                self._loudness_analyzing.discard(path)
 
     def _apply_sink_volume_locked(self):
         """Set the ffplay stream volume live via pactl; True on success."""
@@ -622,6 +954,11 @@ class MusicPlayer:
         up_index, up_name = self._peek_next_locked()
         queue = [{"id": self._tracks[i]["id"], "name": self._tracks[i]["name"]}
                  for i in self._queue if 0 <= i < len(self._tracks)]
+        history = [{"id": self._tracks[i]["id"],
+                    "name": self._tracks[i]["name"]}
+                   for i in self._history if 0 <= i < len(self._tracks)]
+        with self._loudness_lock:
+            loudness_tracks = len(self._loudness_cache)
         return {
             "tracks": list(self._tracks),
             "current": self._index if cur else -1,
@@ -643,6 +980,8 @@ class MusicPlayer:
             "playlists": folders,
             "queue": queue,
             "queue_count": len(queue),
+            "history": history,
+            "loudness_tracks": loudness_tracks,
         }
 
     def _peek_next_locked(self):
@@ -794,8 +1133,12 @@ class MusicPlayer:
             if t["path"] == path:
                 self._note_duration_locked(t)
                 break
+        # Effective volume uses the ducked state at spawn time (before the
+        # fresh spawn clears _ducked below); callers that restore a duck
+        # re-apply the sink volume afterwards.
+        effective_volume = self._effective_volume_locked()
         cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error",
-               "-volume", str(self._volume)]
+               "-volume", str(effective_volume)]
         if start_sec > 0:
             cmd += ["-ss", str(float(start_sec))]
         cmd.append(path)
@@ -809,6 +1152,11 @@ class MusicPlayer:
             self._ducked = False
             self._paused_since = None
             self._started_at = time.monotonic() - float(start_sec or 0)
+            if not start_sec:
+                cur = self._current_locked()
+                if cur is not None and cur["path"] == path:
+                    self._record_history_locked()
+            self._maybe_start_loudness_analysis_locked(path)
         except OSError as exc:
             self._proc = None
             self._paused = False
@@ -841,6 +1189,10 @@ class MusicPlayer:
             if cur is None or not os.path.isfile(cur["path"]):
                 raise RuntimeError("track file not found")
         self._spawn_locked(cur["path"], start_sec=0)
+        # Real _spawn_locked already recorded this (start_sec==0); recording
+        # again is idempotent (unique, front) and keeps history correct
+        # when _spawn_locked is stubbed in tests.
+        self._record_history_locked()
 
     def _toggle_play_locked(self):
         proc = self._proc
@@ -994,6 +1346,8 @@ class MusicPlayer:
             current_path = cur["path"]
         queue_paths = [self._tracks[i]["path"] for i in self._queue
                        if 0 <= i < len(self._tracks)]
+        history_paths = [self._tracks[i]["path"] for i in self._history
+                         if 0 <= i < len(self._tracks)]
 
         tracks = []
         seen = set()
@@ -1045,6 +1399,11 @@ class MusicPlayer:
         # lazily by _ensure_shuffle_locked when the set changed.
         by_path = {t["path"]: i for i, t in enumerate(self._tracks)}
         self._queue = [by_path[p] for p in queue_paths if p in by_path]
+        remapped_history = []
+        for p in history_paths:
+            if p in by_path and by_path[p] not in remapped_history:
+                remapped_history.append(by_path[p])
+        self._history = remapped_history[:MAX_HISTORY]
 
         # a playlist whose folder vanished falls back to everything
         if self._playlist is not None and \

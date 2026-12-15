@@ -148,6 +148,11 @@ sed -e "s#/home/finn#$APP_HOME#g" \
     deploy/piano-bt.service > /etc/systemd/system/piano-bt.service
 systemctl enable piano-bt.service >/dev/null 2>&1 || true
 
+# Daily whole-Pi reboot at midnight (timer must be enabled + started).
+install -m 644 deploy/piano-reboot.service /etc/systemd/system/piano-reboot.service
+install -m 644 deploy/piano-reboot.timer /etc/systemd/system/piano-reboot.timer
+systemctl enable --now piano-reboot.timer >/dev/null 2>&1 || true
+
 for rule in 60-sayo-numpad.rules 29-komplete-kontrol.rules; do
   sed -e "s#GROUP=\"finn\"#GROUP=\"$APP_USER\"#g" "deploy/$rule" \
     > "/etc/udev/rules.d/$rule"

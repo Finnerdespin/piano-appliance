@@ -1,0 +1,6 @@
+[Unit]
+Description=Daily reboot of the piano Pi (midnight)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl reboot

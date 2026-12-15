@@ -366,6 +366,33 @@ def bluetooth_overlay(previous, current):
     return ("BLUETOOTH", "ENABLED" if current else "DISABLED")
 
 
+def instrument_overlay_text(previous, current):
+    """Overlay text for an instrument preset change, or None.
+
+    None covers the first sighting after startup (previous is None,
+    used as the baseline), a missing/empty current preset (older
+    servers without an "instrument" key), and an unchanged preset.
+    The text is the new preset name upper-cased, truncated to fit.
+    """
+    if previous is None or current is None:
+        return None
+    prev = str(previous).strip()
+    cur = str(current).strip()
+    if not prev or not cur:
+        return None
+    if fix_text(prev) == fix_text(cur):
+        return None
+    return fix_text(cur)[:16]
+
+
+def instrument_overlay(previous, current):
+    """("INSTRUMENT", text) for a preset change, or None (incl. baseline)."""
+    text = instrument_overlay_text(previous, current)
+    if text is None:
+        return None
+    return ("INSTRUMENT", text)
+
+
 def fetch_json(path):
     url = PIANO_URL.rstrip("/") + path
     with urllib.request.urlopen(url, timeout=3) as resp:
@@ -431,6 +458,15 @@ def main(argv):
             now = time.monotonic()
 
             # ---- change detection for transient overlays ----
+            # Older servers may lack "instrument" entirely; a missing or
+            # empty value keeps the previous baseline (like bluetooth on
+            # a failed /api/state fetch) instead of resetting it to None.
+            instrument = state.get("instrument") if isinstance(state, dict) \
+                else None
+            instrument_current = instrument.get("current") \
+                if isinstance(instrument, dict) else None
+            if not instrument_current and baseline is not None:
+                instrument_current = baseline.get("instrument")
             current = {
                 "volume": cfg.get("sink_volume"),
                 "piano_volume": cfg.get("piano_volume"),
@@ -442,6 +478,7 @@ def main(argv):
                 "hotspot": state.get("wifi_hotspot") if state else None,
                 "bluetooth": (state.get("bluetooth") if state
                               else (baseline or {}).get("bluetooth")),
+                "instrument": instrument_current,
             }
             if baseline is None:
                 baseline = current
@@ -466,6 +503,10 @@ def main(argv):
                         current["soundfont"]:
                     sf = os.path.basename(str(current["soundfont"]))
                     new_overlay = ("SOUNDFONT", os.path.splitext(sf)[0])
+                elif instrument_overlay(baseline["instrument"],
+                                        current["instrument"]) is not None:
+                    new_overlay = instrument_overlay(baseline["instrument"],
+                                                     current["instrument"])
                 elif current["piano_volume"] != baseline["piano_volume"] and \
                         current["piano_volume"] is not None:
                     new_overlay = ("PIANO VOL", f'{current["piano_volume"]}%')

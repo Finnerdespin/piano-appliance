@@ -138,6 +138,116 @@ class IdleTimer:
         return self.expired(now, locked)
 
 
+# Holding a volume key ramps the volume: the initial press adjusts once,
+# then adjust_volume(+-5) re-fires every VOLUME_RAMP_MS until release.
+# Software-side only -- device autorepeat (value=2) events stay ignored.
+VOLUME_RAMP_MS = 150
+VOLUME_DELTAS = {"volume_up": 5, "volume_down": -5}
+
+
+class VolumeHoldTracker:
+    """Track a held volume key and when its next ramp step is due.
+
+    Pure state machine (like ResetGate/IdleTimer), unit-tested without
+    hardware.  ``press(key, action, now)`` records a volume_up/down press
+    (replacing any previously held volume key); other actions are ignored.
+    ``release(key)`` clears the hold when that key is released.
+    ``due(now, locked, power_off)`` returns a list with one volume delta
+    when a ramp step is due, else an empty list.  While locked or powered
+    off it returns [] without consuming the pending step, so ramping
+    pauses (single step, no catch-up burst) and resumes when ungated.
+    ``now`` values are monotonic seconds, like IdleTimer/ResetGate.
+    """
+
+    def __init__(self, interval_ms=VOLUME_RAMP_MS, interval_seconds=None):
+        if interval_seconds is not None:
+            interval_ms = float(interval_seconds) * 1000.0
+        self.interval_ms = float(interval_ms)
+        self.interval = self.interval_ms / 1000.0
+        self.interval_seconds = self.interval
+        self._key = None
+        self._action = None
+        self._delta = 0
+        self._pressed_at = None
+        self._next_due = None
+
+    @property
+    def held_key(self):
+        return self._key
+
+    # Short aliases for convenience in daemon()/tests.
+    @property
+    def key(self):
+        return self._key
+
+    @property
+    def held_action(self):
+        return self._action
+
+    @property
+    def action(self):
+        return self._action
+
+    @property
+    def pressed_at(self):
+        return self._pressed_at
+
+    def __bool__(self):
+        return self._key is not None
+
+    def is_held(self, key=None):
+        if self._key is None:
+            return False
+        return key is None or key == self._key
+
+    def press(self, key, action, now=None):
+        """Record a volume-key press.  True when a hold was recorded."""
+        delta = VOLUME_DELTAS.get(action)
+        if delta is None:
+            return False
+        if now is None:
+            now = time.monotonic()
+        self._key = key
+        self._action = action
+        self._delta = delta
+        self._pressed_at = now
+        self._next_due = now + self.interval
+        return True
+
+    def release(self, key=None):
+        """Clear the hold (only when `key` is the held key, if given)."""
+        if self._key is None:
+            return False
+        if key is not None and key != self._key:
+            return False
+        self._key = None
+        self._action = None
+        self._delta = 0
+        self._pressed_at = None
+        self._next_due = None
+        return True
+
+    # Alias: releasing/clearing are the same "stop tracking" operation.
+    def clear(self, key=None):
+        return self.release(key)
+
+    def due(self, now=None, locked=False, power_off=False):
+        """[delta] when a ramp step is due now, else []."""
+        if now is None:
+            now = time.monotonic()
+        if locked or power_off or self._key is None or self._next_due is None:
+            return []
+        # 1e-6 s tolerance: float addition at a large monotonic base
+        # (e.g. 100.15 + 0.15) can land a hair past the exact boundary.
+        if now + 1e-6 < self._next_due:
+            return []
+        delta = self._delta
+        # Reschedule from now (not += interval) so a blocked loop or a
+        # long gated stretch yields one step, never a catch-up burst.
+        self._next_due = now + self.interval
+        return [delta]
+
+
 # --------------------------------------------------------------------------- #
 def key_names():
     names = {}
@@ -861,6 +971,10 @@ def daemon():
     # Auto-lock after AUTOLOCK_SECONDS idle (any key press/release counts).
     idle_timer = IdleTimer()
 
+    # Hold-to-ramp volume: software tracking of held volume keys so a
+    # sustained press keeps stepping volume every VOLUME_RAMP_MS.
+    volume_tracker = VolumeHoldTracker()
+
     def _blink_reset(generation):
         while reset_gate.generation == generation and \
                 reset_gate.is_pending(time.monotonic()) and not power_off:
@@ -946,6 +1060,20 @@ def daemon():
             schedule_lights(True, "auto-locked after 15s idle")
             log(f"auto-locked after {AUTOLOCK_SECONDS:g}s idle")
             play_sfx("locked")
+        # Hold-to-ramp: re-fire the volume step while a volume key is
+        # held.  Same locked/power_off gating as a normal volume press;
+        # due() suppresses output while gated but keeps the hold tracked
+        # until its release event arrives.
+        held_key = volume_tracker.held_key
+        if held_key is not None:
+            for delta in volume_tracker.due(now, locked=locked,
+                                            power_off=power_off):
+                last_action[held_key] = now
+                idle_timer.touch(now)
+                try:
+                    adjust_volume(delta)
+                except (urllib.error.URLError, OSError, ValueError) as exc:
+                    log(f"{held_key}: volume ramp failed: {exc}")
         if now - last_scan >= 5.0:
             last_scan = now
             present = set()
@@ -969,14 +1097,20 @@ def daemon():
                         fds.pop(path).close()
                     except OSError:
                         pass
+                    # A release event may never arrive for a held key on
+                    # a vanished device; don't leave it ramping forever.
+                    volume_tracker.release()
                     log(f"detached {path}")
 
         if not fds:
             time.sleep(1)
             continue
 
+        # Poll faster while a volume key is held so ramp steps are timely.
+        select_timeout = 0.05 if volume_tracker.is_held() else 1.0
         try:
-            ready, _, _ = select.select(list(fds.values()), [], [], 1.0)
+            ready, _, _ = select.select(list(fds.values()), [], [],
+                                        select_timeout)
         except (OSError, ValueError) as exc:
             log(f"select failed: {exc}")
             for fd in fds.values():
@@ -985,6 +1119,7 @@ def daemon():
                 except OSError:
                     pass
             fds.clear()
+            volume_tracker.release()
             continue
 
         for fd in ready:
@@ -999,6 +1134,7 @@ def daemon():
                             fds.pop(path).close()
                         except OSError:
                             pass
+                        volume_tracker.release()
                         log(f"detached {path} (read failed)")
                 continue
             _, _, etype, code_num, value = EVENT.unpack(data)
@@ -1008,6 +1144,7 @@ def daemon():
             idle_timer.touch(time.monotonic())   # any press/release is use
 
             if value == 0:                  # key released
+                volume_tracker.release(key)
                 restore_led_on_release(key)
                 continue
 
@@ -1053,6 +1190,14 @@ def daemon():
                 continue
 
             act = keymap.get(key)
+            # Record volume holds before the locked/power_off gates below:
+            # the handler gate decides the first step, due() gates ramps,
+            # and the release event still clears the hold either way.
+            # The existing handler below performs the initial +-5 step;
+            # the first ramp is not due until press_time + VOLUME_RAMP_MS,
+            # so the 80 ms last_action debounce cannot double-fire it.
+            if act in VOLUME_DELTAS:
+                volume_tracker.press(key, act, time.monotonic())
             if act != "power_toggle":
                 # Every other key press clicks, even locked/ignored ones.
                 # The Enter/power key clicks after its toggle instead (see

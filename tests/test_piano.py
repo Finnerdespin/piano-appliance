@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -61,12 +62,31 @@ def make_player(testcase, files=("alpha.mp3", "bravo.mp3", "charlie.mp3")):
             fh.write(b"not real audio")
     old_dir, old_roots = music_player.MUSIC_DIR, music_player.SCAN_ROOTS
     old_state = music_player.STATE_PATH
+    old_loud = (music_player.LOUDNESS_CACHE_PATH,
+                music_player.LOUDNORM_CACHE_PATH,
+                music_player.LOUDNESS_PATH)
+    old_loudnorm_env = os.environ.get("PIANO_DISABLE_LOUDNORM")
     music_player.MUSIC_DIR = music_dir
     music_player.SCAN_ROOTS = ()
     music_player.STATE_PATH = os.path.join(tmp.name, "music_state.json")
+    loud_path = os.path.join(tmp.name, "loudness.json")
+    music_player.LOUDNESS_CACHE_PATH = loud_path
+    music_player.LOUDNORM_CACHE_PATH = loud_path
+    music_player.LOUDNESS_PATH = loud_path
+    os.environ["PIANO_DISABLE_LOUDNORM"] = "1"
     testcase.addCleanup(setattr, music_player, "MUSIC_DIR", old_dir)
     testcase.addCleanup(setattr, music_player, "SCAN_ROOTS", old_roots)
     testcase.addCleanup(setattr, music_player, "STATE_PATH", old_state)
+    testcase.addCleanup(setattr, music_player, "LOUDNESS_CACHE_PATH", old_loud[0])
+    testcase.addCleanup(setattr, music_player, "LOUDNORM_CACHE_PATH", old_loud[1])
+    testcase.addCleanup(setattr, music_player, "LOUDNESS_PATH", old_loud[2])
+
+    def _restore_loudnorm_env():
+        if old_loudnorm_env is None:
+            os.environ.pop("PIANO_DISABLE_LOUDNORM", None)
+        else:
+            os.environ["PIANO_DISABLE_LOUDNORM"] = old_loudnorm_env
+    testcase.addCleanup(_restore_loudnorm_env)
     music_player.MusicPlayer._mount_removable_best_effort = lambda self: None
     player = music_player.MusicPlayer()
 
@@ -540,6 +560,209 @@ class MusicPlayerTests(unittest.TestCase):
         snap = player.handle("delete", tracks[1]["id"])
         self.assertEqual(snap["queue"], [])
         self.assertEqual(snap["queue_count"], 0)
+
+
+    # ---- queue_insert / queue_move / queue_save ----
+    def test_queue_insert_plays_next_at_head(self):
+        player, _ = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        player.handle("select", tracks[0]["id"])
+        player.handle("queue_add", value=tracks[2]["id"])      # charlie queued
+        snap = player.handle("queue_insert", value=tracks[1]["id"])  # bravo jumps head
+        self.assertEqual([q["name"] for q in snap["queue"]],
+                         ["bravo.mp3", "charlie.mp3"])
+        self.assertEqual(snap["queue_count"], 2)
+        self.assertEqual(snap["up_next_name"], "bravo.mp3")
+        snap = player.handle("next")
+        self.assertEqual(snap["name"], "bravo.mp3")
+        # queue_insert uses track_id positionally too (like queue_add)
+        snap = player.handle("queue_insert", tracks[0]["id"])
+        self.assertEqual(snap["queue"][0]["name"], "alpha.mp3")
+
+    def test_queue_insert_cap(self):
+        player, _ = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        for _ in range(music_player.MAX_QUEUE):
+            player.handle("queue_insert", value=tracks[0]["id"])
+        self.assertEqual(player.snapshot()["queue_count"], music_player.MAX_QUEUE)
+        with self.assertRaises(ValueError):
+            player.handle("queue_insert", value=tracks[0]["id"])
+
+    def test_queue_move_reorder_and_clamp(self):
+        player, _ = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        for t in tracks:
+            player.handle("queue_add", value=t["id"])
+        snap = player.handle("queue_move", value={"from": 0, "to": 2})
+        self.assertEqual([q["name"] for q in snap["queue"]],
+                         ["bravo.mp3", "charlie.mp3", "alpha.mp3"])
+        snap = player.handle("queue_move", value={"from": 2, "to": 0})
+        self.assertEqual([q["name"] for q in snap["queue"]],
+                         ["alpha.mp3", "bravo.mp3", "charlie.mp3"])
+        # "to" is clamped after the pop: past-the-end means the tail
+        snap = player.handle("queue_move", value={"from": 0, "to": 99})
+        self.assertEqual([q["name"] for q in snap["queue"]],
+                         ["bravo.mp3", "charlie.mp3", "alpha.mp3"])
+        snap = player.handle("queue_move", value={"from": 1, "to": -5})
+        self.assertEqual([q["name"] for q in snap["queue"]],
+                         ["charlie.mp3", "bravo.mp3", "alpha.mp3"])
+
+    def test_queue_move_invalid_raises(self):
+        player, _ = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        player.handle("queue_add", value=tracks[0]["id"])
+        player.handle("queue_add", value=tracks[1]["id"])
+        bad_values = [
+            {"from": 2, "to": 0}, {"from": -1, "to": 0}, {"from": 0},
+            {"to": 0}, {}, None, "nope", [0, 1],
+            {"from": "a", "to": 0}, {"from": 0, "to": 1.5},
+            {"from": True, "to": 0}, {"from": 0, "to": False},
+        ]
+        for bad in bad_values:
+            with self.assertRaises(ValueError, msg=f"value {bad!r}"):
+                player.handle("queue_move", value=bad)
+        self.assertEqual([q["name"] for q in player.snapshot()["queue"]],
+                         ["alpha.mp3", "bravo.mp3"])
+
+    def test_queue_save_copies_and_scans(self):
+        player, music_dir = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        with self.assertRaises(ValueError):
+            player.handle("queue_save", value="empty")
+        player.handle("queue_add", value=tracks[1]["id"])
+        player.handle("queue_add", value=tracks[2]["id"])
+        snap = player.handle("queue_save", value="My Mix")
+        self.assertTrue(snap["ok"])
+        self.assertEqual(snap["count"], 2)
+        folder = snap["folder"]
+        self.assertEqual(os.path.dirname(folder),
+                         os.path.join(music_dir, "saved-queues"))
+        self.assertEqual(sorted(os.listdir(folder)), ["bravo.mp3", "charlie.mp3"])
+        # the rescan makes the saved folder a playlist with the copies
+        self.assertEqual(len(snap["tracks"]), 5)
+        self.assertIn("saved-queues/My Mix",
+                      [p["name"] for p in snap["playlists"]])
+        # saving under the same name again gets a -2 suffix
+        snap2 = player.handle("queue_save", value="My Mix")
+        self.assertTrue(snap2["folder"].endswith("My Mix-2"))
+        self.assertEqual(snap2["count"], 2)
+
+    def test_queue_save_default_name_is_timestamp_folder(self):
+        player, music_dir = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        player.handle("queue_add", value=tracks[0]["id"])
+        snap = player.handle("queue_save")
+        self.assertTrue(snap["ok"])
+        self.assertTrue(os.path.dirname(snap["folder"]).endswith("saved-queues"))
+        self.assertEqual(snap["count"], 1)
+        self.assertTrue(os.path.isfile(os.path.join(snap["folder"], "alpha.mp3")))
+
+    # ---- recently-played history ----
+    def test_history_record_order_and_seek_no_duplicate(self):
+        player, _ = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        self.assertEqual(player.snapshot()["history"], [])
+        snap = player.handle("select", tracks[0]["id"])
+        self.assertEqual([h["name"] for h in snap["history"]], ["alpha.mp3"])
+        snap = player.handle("select", tracks[2]["id"])
+        self.assertEqual([h["name"] for h in snap["history"]],
+                         ["charlie.mp3", "alpha.mp3"])
+        # replaying a track moves it to the front, still unique
+        snap = player.handle("select", tracks[0]["id"])
+        self.assertEqual([h["name"] for h in snap["history"]],
+                         ["alpha.mp3", "charlie.mp3"])
+        # seek respawns with start_sec>0: no new/reordered history entry
+        snap = player.handle("seek", value=9)
+        self.assertEqual([h["name"] for h in snap["history"]],
+                         ["alpha.mp3", "charlie.mp3"])
+        self.assertEqual(len(snap["history"]), 2)
+        # persisted by path in the state payload
+        with player._lock:
+            payload = player._state_payload_locked()
+        self.assertEqual([os.path.basename(p) for p in payload["history"]],
+                         ["alpha.mp3", "charlie.mp3"])
+
+    def test_history_survives_rescan_remap(self):
+        player, music_dir = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        player.handle("select", tracks[1]["id"])
+        player.handle("select", tracks[2]["id"])
+        with open(os.path.join(music_dir, "aardvark.mp3"), "wb") as fh:
+            fh.write(b"not real audio")
+        with player._lock:
+            player._scan_locked()
+        snap = player.snapshot()
+        self.assertEqual([h["name"] for h in snap["history"]],
+                         ["charlie.mp3", "bravo.mp3"])
+
+    # ---- loudness normalization ----
+    def test_loudness_gain_clamp_math(self):
+        gain = music_player._loudness_gain_db
+        self.assertEqual(gain(-16.0), 0.0)
+        self.assertEqual(gain(-20.0), 4.0)
+        self.assertEqual(gain(-28.0), 12.0)
+        self.assertEqual(gain(-40.0), 12.0)     # clamped
+        self.assertEqual(gain(-4.0), -12.0)
+        self.assertEqual(gain(0.0), -12.0)      # clamped
+        self.assertEqual(music_player.MusicPlayer._loudness_gain_db(-20.0), 4.0)
+        self.assertEqual(music_player.LOUDNORM_TARGET_LUFS, -16.0)
+
+    def test_effective_volume_cache_and_duck(self):
+        player, _ = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        player.handle("select", tracks[0]["id"])
+        path = tracks[0]["path"]
+        st = os.stat(path)
+        with player._lock:
+            self.assertEqual(player._loudness_factor_locked(), 1.0)
+            self.assertEqual(player._effective_volume_locked(), 100)
+            player._loudness_cache[path] = {
+                "size": st.st_size, "mtime": st.st_mtime, "gain_db": -6.0}
+            self.assertAlmostEqual(player._loudness_factor_locked(),
+                                   10 ** (-6.0 / 20.0), places=6)
+            self.assertEqual(player._effective_volume_locked(), 50)
+        snap = player.handle("duck")
+        self.assertTrue(snap["ducked"])
+        with player._lock:
+            # 100 * 10^(-6/20) * 0.7 ~= 35
+            self.assertEqual(player._effective_volume_locked(), 35)
+        player.handle("unduck")
+        with player._lock:
+            player._loudness_cache[path] = {
+                "size": st.st_size, "mtime": st.st_mtime, "gain_db": 12.0}
+            # 100 * ~3.98 clamps to 150
+            self.assertEqual(player._effective_volume_locked(), 150)
+
+    def test_loudness_cache_save_load_roundtrip(self):
+        player, _ = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        path = tracks[0]["path"]
+        st = os.stat(path)
+        entry = {"size": st.st_size, "mtime": st.st_mtime, "gain_db": -3.5}
+        with player._loudness_lock:
+            player._loudness_cache[path] = dict(entry)
+        player._save_loudness_cache()
+        cache_path = music_player._loudness_cache_path()
+        self.assertTrue(os.path.isfile(cache_path))
+        with open(cache_path, encoding="utf-8") as fh:
+            on_disk = json.load(fh)
+        self.assertEqual(on_disk[path]["gain_db"], -3.5)
+        # reload into a cleared cache
+        with player._loudness_lock:
+            player._loudness_cache = {}
+        player._load_loudness_cache()
+        with player._loudness_lock:
+            loaded = dict(player._loudness_cache.get(path) or {})
+        self.assertEqual(loaded["gain_db"], -3.5)
+        self.assertEqual(loaded["size"], st.st_size)
+        self.assertAlmostEqual(loaded["mtime"], st.st_mtime, places=6)
+        self.assertEqual(player.snapshot()["loudness_tracks"], 1)
+        # a corrupt cache file loads as empty instead of raising
+        with open(cache_path, "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        player._load_loudness_cache()
+        with player._loudness_lock:
+            self.assertEqual(player._loudness_cache, {})
 
 
 class SayoLightsTests(unittest.TestCase):
@@ -1391,10 +1614,30 @@ class InstrumentPresetTests(unittest.TestCase):
     def test_preset_by_name_helper(self):
         web = self.web
         self.assertEqual(web._preset_by_name("Grand Piano"),
-                         {"name": "Grand Piano", "program": 0})
+                         {"name": "Grand Piano", "program": 0, "volume": 100})
         self.assertEqual(web._preset_by_name("Strings")["program"], 48)
+        self.assertEqual(web._preset_by_name("Strings")["volume"], 95)
         self.assertIsNone(web._preset_by_name("Banjo"))
         self.assertIsNone(web._preset_by_name(None))
+
+    def test_preset_volumes_in_state(self):
+        web = self.web
+        for preset in web.INSTRUMENT_PRESETS:
+            self.assertIn("volume", preset)
+            self.assertTrue(0 <= preset["volume"] <= 127)
+            if preset["name"] == "Grand Piano":
+                self.assertEqual(preset["volume"], 100)
+            else:
+                self.assertTrue(80 <= preset["volume"] <= 115,
+                                msg=preset["name"])
+        state = web._instrument_state(
+            dict(web.DEFAULTS, instrument_preset="Flute"))
+        self.assertEqual(state["volume"], 115)
+        self.assertEqual(state["presets"], web.INSTRUMENT_PRESETS)
+        # raw program state uses volume 100
+        state = web._instrument_state(
+            dict(web.DEFAULTS, instrument_preset="Program 40"))
+        self.assertEqual(state["volume"], 100)
 
     def test_api_instrument_preset_sends_and_persists(self):
         web = self.web
@@ -1404,10 +1647,17 @@ class InstrumentPresetTests(unittest.TestCase):
         self.assertEqual(result["instrument"]["program"], 19)
         self.assertEqual(result["presets"], web.INSTRUMENT_PRESETS)
         self.assertEqual(web.load_config()["instrument_preset"], "Church Organ")
-        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(len(self.sent), 2)
         self.assertEqual(self.sent[0].type, "program_change")
         self.assertEqual(self.sent[0].program, 19)
         self.assertEqual(self.sent[0].channel, 0)
+        # per-preset volume trim: CC7 right after the program change
+        church = web._preset_by_name("Church Organ")
+        self.assertEqual(self.sent[1].type, "control_change")
+        self.assertEqual(self.sent[1].control, 7)
+        self.assertEqual(self.sent[1].value, church["volume"])
+        self.assertEqual(self.sent[1].channel, 0)
+        self.assertEqual(result["instrument"]["volume"], church["volume"])
         self.assertEqual(web._instrument_state()["current"], "Church Organ")
 
     def test_api_instrument_unknown_preset_raises(self):
@@ -1423,10 +1673,17 @@ class InstrumentPresetTests(unittest.TestCase):
         web = self.web
         result = web.api_instrument({"program": 48})   # matches Strings
         self.assertEqual(result["instrument"]["current"], "Strings")
-        self.assertEqual(self.sent[-1].program, 48)
+        self.assertEqual(self.sent[-2].program, 48)
+        self.assertEqual(self.sent[-1].type, "control_change")
+        self.assertEqual(self.sent[-1].control, 7)
+        self.assertEqual(self.sent[-1].value,
+                         web._preset_by_name("Strings")["volume"])
         result = web.api_instrument({"program": 40})   # no preset matches
         self.assertEqual(result["instrument"]["current"], "Program 40")
         self.assertEqual(result["instrument"]["program"], 40)
+        self.assertEqual(self.sent[-2].program, 40)
+        self.assertEqual(self.sent[-1].value, 100)     # raw program: 100
+        self.assertEqual(result["instrument"]["volume"], 100)
         self.assertEqual(web.load_config()["instrument_preset"], "Program 40")
         self.assertEqual(web._instrument_state()["program"], 40)
         for bad in (-1, 128, "loud", True):
@@ -1456,11 +1713,141 @@ class InstrumentPresetTests(unittest.TestCase):
         web._player = StubPlayer()
         self.addCleanup(setattr, web, "_player", old_player)
         web.api_music({"action": "queue_add", "value": 7})
+        web.api_music({"action": "queue_insert", "value": 8})
+        web.api_music({"action": "queue_move", "value": {"from": 0, "to": 1}})
+        web.api_music({"action": "queue_save", "value": "mix"})
+        web.api_music({"action": "queue_save"})
         web.api_music({"action": "queue_remove", "value": 0})
         web.api_music({"action": "queue_clear"})
         self.assertEqual(calls, [("queue_add", None, 7),
+                                 ("queue_insert", None, 8),
+                                 ("queue_move", None, {"from": 0, "to": 1}),
+                                 ("queue_save", None, "mix"),
+                                 ("queue_save", None, None),
                                  ("queue_remove", None, 0),
                                  ("queue_clear", None, None)])
+
+
+class LibraryHealthTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.web = load_web_module()
+
+    def setUp(self):
+        self.web._health_job = {"status": "idle", "started_at": None,
+                                "finished_at": None}
+
+    def test_library_health_report_grouping(self):
+        web = self.web
+        entries = [
+            {"path": "/m/a.mp3", "name": "a.mp3", "size": 1000,
+             "duration": 180.0, "exists": True, "probe_ok": True},
+            {"path": "/m/b.mp3", "name": "b.mp3", "size": 1000,
+             "duration": 180.4, "exists": True, "probe_ok": True},
+            {"path": "/m/c.mp3", "name": "c.mp3", "size": 1000,
+             "duration": 181.0, "exists": True, "probe_ok": True},
+            {"path": "/m/d.mp3", "name": "d.mp3", "size": 2000,
+             "duration": 90.0, "exists": True, "probe_ok": True},
+            {"path": "/m/e.mp3", "name": "e.mp3", "size": 2000,
+             "duration": 90.2, "exists": True, "probe_ok": True},
+            {"path": "/m/missing.mp3", "name": "missing.mp3", "size": 0,
+             "duration": None, "exists": False, "probe_ok": False},
+            {"path": "/m/bad.mp3", "name": "bad.mp3", "size": 500,
+             "duration": None, "exists": True, "probe_ok": False},
+            {"path": "/m/zero.mp3", "name": "zero.mp3", "size": 500,
+             "duration": 0, "exists": True, "probe_ok": True},
+            {"path": "/m/unique.mp3", "name": "unique.mp3", "size": 999,
+             "duration": 10.0, "exists": True, "probe_ok": True},
+        ]
+        report = web._library_health_report(entries)
+        self.assertEqual(report["total_tracks"], 9)
+        self.assertEqual(report["total_size_bytes"],
+                         1000 * 3 + 2000 * 2 + 500 * 2 + 999)
+        self.assertAlmostEqual(report["total_duration_s"],
+                               180.0 + 180.4 + 181.0 + 90.0 + 90.2 + 10.0,
+                               places=1)
+        self.assertEqual(report["missing"], ["/m/missing.mp3"])
+        self.assertEqual(report["corrupt"], ["/m/bad.mp3", "/m/zero.mp3"])
+        # sorted by size descending; 180.0/180.4 group together (round)
+        self.assertEqual(
+            report["duplicates"],
+            [{"size": 2000, "duration_s": 90.0,
+              "paths": ["/m/d.mp3", "/m/e.mp3"]},
+             {"size": 1000, "duration_s": 180.0,
+              "paths": ["/m/a.mp3", "/m/b.mp3"]}])
+
+    def test_library_health_report_caps_duplicate_groups(self):
+        web = self.web
+        entries = []
+        for i in range(60):
+            for suffix in ("a", "b"):
+                entries.append({
+                    "path": f"/m/g{i}{suffix}.mp3", "name": f"g{i}{suffix}.mp3",
+                    "size": 1000 + i, "duration": 60.0,
+                    "exists": True, "probe_ok": True})
+        report = web._library_health_report(entries)
+        self.assertEqual(len(report["duplicates"]), 50)
+        self.assertEqual(report["duplicates"][0]["size"], 1059)
+
+    def test_library_health_empty_report(self):
+        report = self.web._library_health_report([])
+        self.assertEqual(report, {"total_tracks": 0, "total_duration_s": 0.0,
+                                  "total_size_bytes": 0, "missing": [],
+                                  "corrupt": [], "duplicates": []})
+
+    def test_library_health_endpoint_start_and_status(self):
+        web = self.web
+        gate = threading.Event()
+        probed = {
+            "a.mp3": (True, 1000, 180.0, True),
+            "b.mp3": (True, 1000, 180.0, True),
+            "c.mp3": (False, 0, None, False),
+            "d.mp3": (True, 500, None, False),
+        }
+
+        def fake_probe(path):
+            gate.wait(timeout=5)
+            return probed[os.path.basename(path)]
+
+        tracks = [{"path": f"/fake/{name}", "name": name}
+                  for name in ("a.mp3", "b.mp3", "c.mp3", "d.mp3")]
+
+        class StubPlayer:
+            def snapshot(self):
+                return {"tracks": list(tracks)}
+
+        old_probe, old_player = web._probe_track, web._player
+        web._probe_track = fake_probe
+        web._player = StubPlayer()
+
+        def restore():
+            web._probe_track, web._player = old_probe, old_player
+            gate.set()
+        self.addCleanup(restore)
+
+        self.assertEqual(web.api_library_health_status()["status"], "idle")
+        started = web.api_library_health_start()
+        self.assertEqual(started["status"], "running")
+        # a second start while running returns the running job, no new run
+        again = web.api_library_health_start()
+        self.assertEqual(again["status"], "running")
+        gate.set()
+        job = {}
+        for _ in range(100):
+            job = web.api_library_health_status()
+            if job.get("status") == "done":
+                break
+            time.sleep(0.05)
+        self.assertEqual(job["status"], "done")
+        self.assertIsNotNone(job.get("finished_at"))
+        self.assertEqual(job["total_tracks"], 4)
+        self.assertEqual(job["missing"], ["/fake/c.mp3"])
+        self.assertEqual(job["corrupt"], ["/fake/d.mp3"])
+        self.assertEqual(job["duplicates"],
+                         [{"size": 1000, "duration_s": 180.0,
+                           "paths": ["/fake/a.mp3", "/fake/b.mp3"]}])
+        # report fields are also available nested
+        self.assertEqual(job["report"]["total_tracks"], 4)
 
 
 class BtBridgeTests(unittest.TestCase):
@@ -1487,8 +1874,20 @@ class BtBridgeTests(unittest.TestCase):
         self.bt.api_call = lambda path, body=None: calls.append((path, body)) or {"ok": True}
         self.addCleanup(setattr, self.bt, "api_call", old)
         self.bt.handle_request({"cmd": "music", "action": "queue_add", "value": 3})
+        self.bt.handle_request({"cmd": "music", "action": "queue_insert", "value": 4})
+        self.bt.handle_request({"cmd": "music", "action": "queue_move",
+                                "value": {"from": 0, "to": 1}})
+        self.bt.handle_request({"cmd": "music", "action": "queue_save",
+                                "value": "mix"})
         self.assertEqual(calls, [("/api/music",
-                                  {"action": "queue_add", "value": 3})])
+                                  {"action": "queue_add", "value": 3}),
+                                 ("/api/music",
+                                  {"action": "queue_insert", "value": 4}),
+                                 ("/api/music",
+                                  {"action": "queue_move",
+                                   "value": {"from": 0, "to": 1}}),
+                                 ("/api/music",
+                                  {"action": "queue_save", "value": "mix"})])
 
 
 if __name__ == "__main__":
