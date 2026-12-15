@@ -149,11 +149,10 @@ def resolve_soundfont(cfg):
 def _apply_piano_volume_on_start(cfg):
     """Re-apply the configured FluidSynth stream volume after (re)start."""
     try:
-        pct = int(cfg.get("piano_volume", 40))
+        pct = int(cfg.get("piano_volume", 100))
     except (TypeError, ValueError):
-        pct = 40
-    # Piano stream volume is hard-capped at 40% (pad_config.PIANO_VOLUME_MAX).
-    pct = max(0, min(40, pct))
+        pct = 100
+    pct = max(0, min(100, pct))
     # FluidSynth's PipeWire stream can take a few seconds to appear after
     # the synth starts; retry until it does (or ~20 s pass).
     for _attempt in range(10):

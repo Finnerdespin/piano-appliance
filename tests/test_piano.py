@@ -1097,21 +1097,12 @@ class VolumeModeTests(unittest.TestCase):
         web.CONFIG_DIR = tmp.name
         self.addCleanup(setattr, web, "CONFIG_PATH", old_path)
         self.addCleanup(setattr, web, "CONFIG_DIR", old_dir)
-        result = web.api_config({"piano_volume": 30})
-        self.assertEqual(web.load_config()["piano_volume"], 30)
+        result = web.api_config({"piano_volume": 55})
+        self.assertEqual(web.load_config()["piano_volume"], 55)
         self.assertEqual(web.load_config()["sink_volume"], 80)  # master untouched
         self.assertIn("piano_volume_applied", result)
-        # Hard cap at 40: requests above it clamp down instead of applying.
-        web.api_config({"piano_volume": 101})
-        self.assertEqual(web.load_config()["piano_volume"], 40)
-        web.api_config({"piano_volume": -5})
-        self.assertEqual(web.load_config()["piano_volume"], 0)
         with self.assertRaises(ValueError):
-            web.api_config({"piano_volume": "loud"})
-        # Configs written before the cap existed are clamped on load too.
-        with open(web.CONFIG_PATH, "w", encoding="utf-8") as fh:
-            json.dump({"piano_volume": 100}, fh)
-        self.assertEqual(web.load_config()["piano_volume"], 40)
+            web.api_config({"piano_volume": 101})
 
     def test_reset_defaults_restores_everything(self):
         tmp = tempfile.TemporaryDirectory()

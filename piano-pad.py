@@ -29,7 +29,6 @@ from pad_config import (
     DEFAULT_CODE,
     DEFAULT_KEYMAP,
     KEYMAP_PATH,
-    PIANO_VOLUME_MAX,
     POSITIONS,
     STATUS_PATH,
 )
@@ -329,8 +328,8 @@ def adjust_volume(delta):
     elif mode == "piano":
         # Piano volume is FluidSynth's own stream gain, NOT the master sink
         # (the sink would audibly move the music too).
-        volume = cfg.get("piano_volume", PIANO_VOLUME_MAX)
-        target = max(0, min(PIANO_VOLUME_MAX, int(volume) + delta))
+        volume = cfg.get("piano_volume", 100)
+        target = max(0, min(100, int(volume) + delta))
         api("/api/config", {"piano_volume": target})
         part = f"piano {volume}%->{target}%"
     else:                                  # music

@@ -17,11 +17,6 @@ DEFAULT_CODE = "2327"
 MIN_CODE_LEN = 4
 MAX_CODE_LEN = 12
 
-# Hard cap for the piano (FluidSynth stream) volume.  Enforced by the pad
-# volume keys, the web panel config API and the synth on start, so the
-# piano stream can never be louder than this (master/music are unaffected).
-PIANO_VOLUME_MAX = 40
-
 # 4x6 layout, left to right, top to bottom.  Digit keys are "fixed": the
 # daemon consumes them for the PIN buffer only, so the panel cannot remap
 # them.  Music transport lives on positions 5-8 (row 2).
