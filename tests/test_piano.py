@@ -435,6 +435,112 @@ class MusicPlayerTests(unittest.TestCase):
         self.assertIsNone(player.snapshot()["playlist"])
         self.assertEqual(player.snapshot()["playlist_digit"], 0)
 
+    def test_queue_add_next_plays_queued_before_sequential(self):
+        player, _ = make_player(self)
+        tracks = player.snapshot()["tracks"]      # alpha, bravo, charlie
+        player.handle("select", tracks[0]["id"])
+        snap = player.handle("queue_add", value=tracks[2]["id"])
+        self.assertEqual(snap["queue_count"], 1)
+        self.assertEqual(snap["queue"],
+                         [{"id": tracks[2]["id"], "name": "charlie.mp3"}])
+        self.assertEqual(snap["up_next_name"], "charlie.mp3")
+        snap = player.handle("next")              # manual next consumes queue
+        self.assertEqual(snap["name"], "charlie.mp3")
+        self.assertEqual(snap["queue"], [])
+        self.assertEqual(snap["queue_count"], 0)
+
+    def test_queue_peek_does_not_consume(self):
+        player, _ = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        player.handle("select", tracks[0]["id"])
+        player.handle("queue_add", value=tracks[2]["id"])
+        for _ in range(3):
+            snap = player.snapshot()
+            self.assertEqual(snap["up_next_name"], "charlie.mp3")
+            self.assertEqual(snap["queue_count"], 1)
+
+    def test_queue_remove_clear_and_invalid_raise(self):
+        player, _ = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        player.handle("queue_add", value=tracks[1]["id"])
+        player.handle("queue_add", value=tracks[2]["id"])
+        snap = player.handle("queue_remove", value=0)
+        self.assertEqual([q["name"] for q in snap["queue"]], ["charlie.mp3"])
+        with self.assertRaises(ValueError):
+            player.handle("queue_remove", value=1)     # now out of range
+        with self.assertRaises(ValueError):
+            player.handle("queue_remove", value=-1)
+        with self.assertRaises(ValueError):
+            player.handle("queue_add", value=9999)     # unknown track id
+        with self.assertRaises(ValueError):
+            player.handle("queue_add", value="nope")
+        snap = player.handle("queue_clear")
+        self.assertEqual(snap["queue"], [])
+        self.assertEqual(snap["queue_count"], 0)
+        with self.assertRaises(ValueError):
+            player.handle("queue_remove", value=0)
+
+    def test_repeat_one_precedence_over_queue(self):
+        player, _ = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        player.handle("select", tracks[0]["id"])
+        player.handle("queue_add", value=tracks[2]["id"])
+        snap = player.handle("repeat", value="one")
+        self.assertEqual(snap["up_next_name"], "alpha.mp3")   # repeat-one wins
+        self.assertEqual(snap["up_next_index"], snap["current"])
+        with player._lock:                                     # auto-advance
+            nxt = player._advance_index_locked()
+        self.assertEqual(nxt, tracks[0]["id"] - 1)             # current index 0
+        snap = player.snapshot()
+        self.assertEqual(snap["queue_count"], 1)               # queue untouched
+        self.assertEqual(snap["queue"][0]["name"], "charlie.mp3")
+
+    def test_queue_survives_in_snapshot_order(self):
+        player, _ = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        player.handle("queue_add", value=tracks[2]["id"])
+        player.handle("queue_add", value=tracks[1]["id"])
+        snap = player.snapshot()
+        self.assertEqual([q["name"] for q in snap["queue"]],
+                         ["charlie.mp3", "bravo.mp3"])
+        self.assertEqual(snap["queue_count"], 2)
+        self.assertEqual(snap["up_next_name"], "charlie.mp3")
+
+    def test_queue_prev_ignores_queue(self):
+        player, _ = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        player.handle("select", tracks[2]["id"])
+        player.handle("queue_add", value=tracks[0]["id"])
+        snap = player.handle("prev")
+        self.assertEqual(snap["name"], "bravo.mp3")     # sequential prev
+        self.assertEqual(snap["queue_count"], 1)        # queue left intact
+
+    def test_queue_remap_by_rescan_after_insert_before(self):
+        player, music_dir = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        player.handle("select", tracks[1]["id"])        # bravo
+        player.handle("queue_add", value=tracks[2]["id"])  # charlie
+        # new file sorting (by name) before the queued track shifts indices
+        with open(os.path.join(music_dir, "aardvark.mp3"), "wb") as fh:
+            fh.write(b"not real audio")
+        with player._lock:
+            changed = player._auto_rescan_locked()
+        self.assertTrue(changed)
+        snap = player.snapshot()
+        self.assertEqual(len(snap["tracks"]), 4)
+        self.assertEqual(snap["name"], "bravo.mp3")     # current remapped
+        self.assertEqual([q["name"] for q in snap["queue"]],
+                         ["charlie.mp3"])                # same track by name
+        self.assertEqual(snap["up_next_name"], "charlie.mp3")
+
+    def test_queue_entry_dropped_when_track_deleted(self):
+        player, _ = make_player(self)
+        tracks = player.snapshot()["tracks"]
+        player.handle("queue_add", value=tracks[1]["id"])
+        snap = player.handle("delete", tracks[1]["id"])
+        self.assertEqual(snap["queue"], [])
+        self.assertEqual(snap["queue_count"], 0)
+
 
 class SayoLightsTests(unittest.TestCase):
     def test_frame_checksum_and_layout(self):
@@ -1252,6 +1358,138 @@ class WebPowerTests(unittest.TestCase):
         self.assertTrue(result["started"])
         self.assertEqual(result["addr"], "10.42.0.1")
         self.assertEqual(len(spawned), 1)
+
+class InstrumentPresetTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.web = load_web_module()
+
+    def setUp(self):
+        web = self.web
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._saved = {name: getattr(web, name) for name in
+                       ("CONFIG_PATH", "CONFIG_DIR", "send_midi", "mido")}
+        web.CONFIG_PATH = os.path.join(self._tmp.name, "config.json")
+        web.CONFIG_DIR = self._tmp.name
+        self.sent = []
+        web.send_midi = lambda msg: self.sent.append(msg)
+
+        class FakeMessage:
+            def __init__(self, *args, **kwargs):
+                self.type = args[0] if args else kwargs.pop("type", None)
+                for key, val in kwargs.items():
+                    setattr(self, key, val)
+
+        web.mido = types.SimpleNamespace(Message=FakeMessage)
+
+        def restore():
+            for name, value in self._saved.items():
+                setattr(web, name, value)
+        self.addCleanup(restore)
+
+    def test_preset_by_name_helper(self):
+        web = self.web
+        self.assertEqual(web._preset_by_name("Grand Piano"),
+                         {"name": "Grand Piano", "program": 0})
+        self.assertEqual(web._preset_by_name("Strings")["program"], 48)
+        self.assertIsNone(web._preset_by_name("Banjo"))
+        self.assertIsNone(web._preset_by_name(None))
+
+    def test_api_instrument_preset_sends_and_persists(self):
+        web = self.web
+        result = web.api_instrument({"preset": "Church Organ"})
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["instrument"]["current"], "Church Organ")
+        self.assertEqual(result["instrument"]["program"], 19)
+        self.assertEqual(result["presets"], web.INSTRUMENT_PRESETS)
+        self.assertEqual(web.load_config()["instrument_preset"], "Church Organ")
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0].type, "program_change")
+        self.assertEqual(self.sent[0].program, 19)
+        self.assertEqual(self.sent[0].channel, 0)
+        self.assertEqual(web._instrument_state()["current"], "Church Organ")
+
+    def test_api_instrument_unknown_preset_raises(self):
+        web = self.web
+        with self.assertRaises(ValueError):
+            web.api_instrument({"preset": "Banjo"})
+        self.assertEqual(self.sent, [])          # nothing sent or persisted
+        self.assertEqual(web.load_config()["instrument_preset"], "Grand Piano")
+        with self.assertRaises(ValueError):
+            web.api_instrument({})
+
+    def test_api_instrument_raw_program(self):
+        web = self.web
+        result = web.api_instrument({"program": 48})   # matches Strings
+        self.assertEqual(result["instrument"]["current"], "Strings")
+        self.assertEqual(self.sent[-1].program, 48)
+        result = web.api_instrument({"program": 40})   # no preset matches
+        self.assertEqual(result["instrument"]["current"], "Program 40")
+        self.assertEqual(result["instrument"]["program"], 40)
+        self.assertEqual(web.load_config()["instrument_preset"], "Program 40")
+        self.assertEqual(web._instrument_state()["program"], 40)
+        for bad in (-1, 128, "loud", True):
+            with self.assertRaises(ValueError, msg=f"program {bad!r}"):
+                web.api_instrument({"program": bad})
+
+    def test_load_config_resets_unknown_preset(self):
+        web = self.web
+        cfg = dict(web.DEFAULTS, instrument_preset="Banjo")
+        web.save_config(cfg)
+        self.assertEqual(web.load_config()["instrument_preset"], "Grand Piano")
+        cfg = dict(web.DEFAULTS, instrument_preset="Program 40")
+        web.save_config(cfg)
+        self.assertEqual(web.load_config()["instrument_preset"], "Program 40")
+        self.assertEqual(web._instrument_state(cfg)["program"], 40)
+
+    def test_api_music_queue_routing(self):
+        web = self.web
+        calls = []
+
+        class StubPlayer:
+            def handle(self, action, track_id=None, value=None):
+                calls.append((action, track_id, value))
+                return {"queue_count": 0}
+
+        old_player = web._player
+        web._player = StubPlayer()
+        self.addCleanup(setattr, web, "_player", old_player)
+        web.api_music({"action": "queue_add", "value": 7})
+        web.api_music({"action": "queue_remove", "value": 0})
+        web.api_music({"action": "queue_clear"})
+        self.assertEqual(calls, [("queue_add", None, 7),
+                                 ("queue_remove", None, 0),
+                                 ("queue_clear", None, None)])
+
+
+class BtBridgeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location(
+            "piano_bt", os.path.join(REPO, "piano-bt.py"))
+        cls.bt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.bt)
+
+    def test_instrument_cmd_forwards_only_present_keys(self):
+        calls = []
+        old = self.bt.api_call
+        self.bt.api_call = lambda path, body=None: calls.append((path, body)) or {"ok": True}
+        self.addCleanup(setattr, self.bt, "api_call", old)
+        self.bt.handle_request({"cmd": "instrument", "preset": "Flute"})
+        self.bt.handle_request({"cmd": "instrument", "program": 9})
+        self.assertEqual(calls, [("/api/instrument", {"preset": "Flute"}),
+                                 ("/api/instrument", {"program": 9})])
+
+    def test_music_queue_actions_flow_via_generic_music_cmd(self):
+        calls = []
+        old = self.bt.api_call
+        self.bt.api_call = lambda path, body=None: calls.append((path, body)) or {"ok": True}
+        self.addCleanup(setattr, self.bt, "api_call", old)
+        self.bt.handle_request({"cmd": "music", "action": "queue_add", "value": 3})
+        self.assertEqual(calls, [("/api/music",
+                                  {"action": "queue_add", "value": 3})])
+
 
 if __name__ == "__main__":
     unittest.main()

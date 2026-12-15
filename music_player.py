@@ -22,6 +22,12 @@ STATE_PATH = os.path.expanduser("~/.local/share/piano/music_state.json")
 SCAN_ROOTS = ("/media", "/run/media", "/mnt")
 MAX_UPLOAD = 200 * 1024 * 1024
 DUCK_FACTOR = 0.7             # music volume fraction while an SFX plays
+MAX_QUEUE = 100               # max tracks in the explicit play-next queue
+try:
+    AUTO_RESCAN_SECONDS = max(
+        10, int(os.environ.get("PIANO_MUSIC_RESCAN_SECONDS", "60")))
+except ValueError:
+    AUTO_RESCAN_SECONDS = 60
 
 
 def _run(cmd, timeout=10):
@@ -54,6 +60,7 @@ class MusicPlayer:
         self._repeat = "off"          # "off" | "all" | "one"
         self._shuffle_order = []      # queue: track indices in play order
         self._shuffle_pos = -1        # position of _index in _shuffle_order
+        self._queue = []              # explicit play-next queue: track indices
         self._volume = 100            # music volume %, independent of piano
         self._playlist = None         # folder name, or None = all tracks
         self._started_at = None       # monotonic time the position was 0
@@ -119,6 +126,13 @@ class MusicPlayer:
                 self._set_playlist_digit_locked(value)
             elif action == "seek":
                 self._seek_locked(value)
+            elif action == "queue_add":
+                self._queue_add_locked(value if value is not None else track_id)
+            elif action == "queue_remove":
+                self._queue_remove_locked(
+                    value if value is not None else track_id)
+            elif action == "queue_clear":
+                self._queue = []
             elif action == "duck":
                 self._duck_locked()
             elif action == "unduck":
@@ -128,7 +142,8 @@ class MusicPlayer:
             result = self._snapshot_locked()
             if action in ("play", "start", "next", "prev", "stop", "select",
                           "delete", "shuffle", "repeat", "volume",
-                          "playlist", "playlist_digit", "seek"):
+                          "playlist", "playlist_digit", "seek",
+                          "queue_add", "queue_remove", "queue_clear"):
                 self._save_state_locked(force=(action != "seek"))
             return result
 
@@ -144,6 +159,49 @@ class MusicPlayer:
         self._clear_shuffle_locked()
         if self._shuffle:
             self._build_shuffle_locked()
+
+    def _queue_add_locked(self, value):
+        index, _track = self._find_locked(value)
+        if len(self._queue) >= MAX_QUEUE:
+            raise ValueError(f"queue is full (max {MAX_QUEUE})")
+        self._queue.append(index)
+
+    def _queue_remove_locked(self, value):
+        if isinstance(value, bool):
+            raise ValueError("queue position must be a number")
+        try:
+            if isinstance(value, float) and not value.is_integer():
+                raise ValueError("queue position must be an integer")
+            pos = int(value)
+        except (TypeError, ValueError):
+            raise ValueError("queue position must be a number") from None
+        if not 0 <= pos < len(self._queue):
+            raise ValueError("queue position out of range")
+        self._queue.pop(pos)
+
+    def _queue_next_locked(self, consume=False):
+        """Head of the explicit play-next queue, or None.
+
+        Invalid heads (stale indices) are dropped; with consume=False
+        (peek) a valid head is left in place."""
+        while self._queue:
+            index = self._queue[0]
+            if 0 <= index < len(self._tracks):
+                if consume:
+                    self._queue.pop(0)
+                return index
+            self._queue.pop(0)
+        return None
+
+    def _sync_shuffle_pos_locked(self, index=None):
+        """Sync _shuffle_pos to index (default: current) in the shuffle
+        order, refreshing the order first if the track set changed."""
+        if not self._shuffle:
+            return
+        self._ensure_shuffle_locked()
+        idx = self._index if index is None else index
+        if idx in self._shuffle_order:
+            self._shuffle_pos = self._shuffle_order.index(idx)
 
     def _set_repeat_locked(self, value):
         mode = str(value or "").strip().lower()
@@ -375,6 +433,8 @@ class MusicPlayer:
             "shuffle": self._shuffle,
             "repeat": self._repeat,
             "volume": self._volume,
+            "queue": [self._tracks[i]["path"] for i in self._queue
+                      if 0 <= i < len(self._tracks)],
             "saved_at": time.time(),
         }
 
@@ -419,6 +479,11 @@ class MusicPlayer:
                 if t["path"] == path:
                     self._index = i
                     break
+        queue_paths = st.get("queue")
+        if isinstance(queue_paths, list):
+            by_path = {t["path"]: i for i, t in enumerate(self._tracks)}
+            self._queue = [by_path[p] for p in queue_paths
+                           if p in by_path][:MAX_QUEUE]
         if want_shuffle:
             self._shuffle = True
             self._build_shuffle_locked()
@@ -555,6 +620,8 @@ class MusicPlayer:
         playing = proc_alive and not self._paused
         paused = proc_alive and self._paused
         up_index, up_name = self._peek_next_locked()
+        queue = [{"id": self._tracks[i]["id"], "name": self._tracks[i]["name"]}
+                 for i in self._queue if 0 <= i < len(self._tracks)]
         return {
             "tracks": list(self._tracks),
             "current": self._index if cur else -1,
@@ -574,6 +641,8 @@ class MusicPlayer:
             "playlist": self._playlist,
             "playlist_digit": self._playlist_digit_locked(folders),
             "playlists": folders,
+            "queue": queue,
+            "queue_count": len(queue),
         }
 
     def _peek_next_locked(self):
@@ -584,6 +653,9 @@ class MusicPlayer:
         if self._repeat == "one" and self._current_locked() is not None:
             cur = self._current_locked()
             return self._index, cur["name"]
+        queued = self._queue_next_locked(consume=False)
+        if queued is not None:
+            return queued, self._tracks[queued]["name"]
         if self._shuffle:
             self._ensure_shuffle_locked()
             if not self._shuffle_order:
@@ -607,11 +679,15 @@ class MusicPlayer:
 
     def _advance_index_locked(self):
         """Index for auto-advance on natural track end, or None to stop."""
+        if self._repeat == "one" and self._current_locked() is not None:
+            return self._index
+        queued = self._queue_next_locked(consume=True)
+        if queued is not None:
+            self._sync_shuffle_pos_locked(queued)
+            return queued
         indices = self._play_indices_locked()
         if not indices:
             return None
-        if self._repeat == "one" and self._current_locked() is not None:
-            return self._index
         if self._shuffle:
             return self._shuffle_next_locked()
         if self._index in indices:
@@ -866,6 +942,16 @@ class MusicPlayer:
         indices = self._play_indices_locked()
         if not indices:
             raise RuntimeError("no tracks available")
+        if delta > 0:
+            # Manual next consumes the explicit queue head (prev never
+            # touches it). As before, repeat-one only governs the
+            # natural auto-advance/peek, not this explicit skip.
+            queued = self._queue_next_locked(consume=True)
+            if queued is not None:
+                self._index = queued
+                self._sync_shuffle_pos_locked(queued)
+                self._start_current_locked(restart=True)
+                return
         if self._shuffle:
             if delta > 0:
                 nxt = self._shuffle_next_locked()
@@ -906,6 +992,8 @@ class MusicPlayer:
         cur = self._current_locked()
         if cur:
             current_path = cur["path"]
+        queue_paths = [self._tracks[i]["path"] for i in self._queue
+                       if 0 <= i < len(self._tracks)]
 
         tracks = []
         seen = set()
@@ -951,6 +1039,12 @@ class MusicPlayer:
                 self._index = -1
             elif self._index >= len(self._tracks):
                 self._index = len(self._tracks) - 1
+
+        # remap the play-next queue by path (drops vanished tracks, e.g.
+        # via _delete_locked which rescans); the shuffle order is rebuilt
+        # lazily by _ensure_shuffle_locked when the set changed.
+        by_path = {t["path"]: i for i, t in enumerate(self._tracks)}
+        self._queue = [by_path[p] for p in queue_paths if p in by_path]
 
         # a playlist whose folder vanished falls back to everything
         if self._playlist is not None and \
@@ -1045,13 +1139,31 @@ class MusicPlayer:
     # ------------------------------------------------------------------ #
     # watcher: auto-advance on natural end
     # ------------------------------------------------------------------ #
+    def _auto_rescan_locked(self):
+        """Rescan the library; force-save state only if the track count
+        changed (otherwise the throttled checkpoint in the poll loop is
+        enough). Returns True when the count changed."""
+        before = len(self._tracks)
+        self._scan_locked()
+        changed = len(self._tracks) != before
+        self._save_state_locked(force=changed)
+        return changed
+
     def _watch_loop(self):
+        last_rescan = time.monotonic()
         while True:
             time.sleep(0.5)
             try:
                 self._poll_end()
             except Exception:
                 pass
+            if time.monotonic() - last_rescan >= max(10, AUTO_RESCAN_SECONDS):
+                last_rescan = time.monotonic()
+                try:
+                    with self._lock:
+                        self._auto_rescan_locked()
+                except Exception:
+                    pass
 
     def _poll_end(self):
         with self._lock:

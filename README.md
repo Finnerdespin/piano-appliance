@@ -114,9 +114,10 @@ upload and download.
 | `POST /api/service` | `{"action": "start" \| "stop" \| "restart"}` |
 | `POST /api/config` | `{"gain", "sink_volume", "chime", "soundfont"}` |
 | `POST /api/midi` | Note on/off, CC, program, pitch bend, all-notes-off. |
+| `POST /api/instrument` | `{"preset": "Grand Piano"}` (a name from `GET /api/state`'s `instrument.presets`) or `{"program": 0-127}` — sets the channel-0 GM instrument and persists it. |
 | `POST /api/upload` | Soundfont upload (raw body + `X-Filename`). |
 | `GET /api/music` | Music library + playback snapshot. |
-| `POST /api/music` | `{"action": "play" \| "start" \| "next" \| "prev" \| "stop" \| "scan"}`, `{"action": "select" \| "delete", "id": N}`, `{"action": "shuffle", "value": true/false}` / `{"action": "repeat", "value": "off\|all\|one"}`, or `{"action": "seek", "value": seconds}` (also accepts `{"seconds": n}` / `{"percent": 0-100}`) |
+| `POST /api/music` | `{"action": "play" \| "start" \| "next" \| "prev" \| "stop" \| "scan"}`, `{"action": "select" \| "delete", "id": N}`, `{"action": "shuffle", "value": true/false}` / `{"action": "repeat", "value": "off\|all\|one"}`, `{"action": "queue_add", "value": trackId}` / `{"action": "queue_remove", "value": position}` / `{"action": "queue_clear"}`, or `{"action": "seek", "value": seconds}` (also accepts `{"seconds": n}` / `{"percent": 0-100}`) |
 | `GET /api/music/download?id=N` | Download a library track as the original file. |
 | `POST /api/music/upload` | Audio upload (raw body + `X-Filename`, max 200 MB). |
 | `GET /api/health` | Service states, pad connection, disk/CPU temp, track count, uptime. |
@@ -157,6 +158,16 @@ order, Prev walks it backwards, and *Up next* names the real next song. When
 the queue runs out, playback stops; repeat-all generates a fresh queue
 instead (never starting with the track that just finished) and repeat-one
 replays the current track.
+
+A **play-next queue** (web panel and phone app only) can be built with
+`queue_add` (track id, max 100), `queue_remove` (0-based position) and
+`queue_clear`; the snapshot carries it as `queue`/`queue_count`. The queue
+head plays next on auto-advance and on manual Next (consuming it), but
+on auto-advance repeat-one still wins — it replays the current track and
+leaves the queue untouched — and Prev never touches the queue. The library also **auto-rescans
+every 60 seconds**, so tracks added on USB or in the uploads folder appear
+without pressing Rescan (queue entries are remapped by path and dropped if
+their file vanished).
 
 The progress bar above the transport row is a scrubber: drag or tap it in
 the panel, or drag it in the phone app, to seek. Seeking restarts `ffplay` at
@@ -209,7 +220,9 @@ Default bindings (`keymap.json`):
 
 Digit keys only feed the PIN buffer. Choosing a music folder (playlist) is
 done in the phone app or the web panel (see Music); with nothing selected
-there, playback always covers all songs.
+there, playback always covers all songs. The instrument presets (panel
+*Play* card / `POST /api/instrument`) and the play-next queue are likewise
+web-panel and phone-app only — the pad is unchanged and has no keys for them.
 
 Keys are debounced at 80 ms and the device is re-scanned every 5 s, so
 unplugging the pad is harmless.

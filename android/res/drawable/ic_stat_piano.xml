@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Monochrome eighth-note pair for the media notification small icon;
+         the system tints it, so only these white shapes carry alpha. -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M53,33 L87,27 L87,40 L53,46 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M53,33h5v40h-5z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M82,27h5v40h-5z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M46,73a11,9 0 1,0 22,0a11,9 0 1,0 -22,0" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M75,67a11,9 0 1,0 22,0a11,9 0 1,0 -22,0" />
+</vector>

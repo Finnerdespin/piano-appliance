@@ -3,6 +3,10 @@ package be.finn.piano;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothManager;
@@ -23,6 +27,9 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.media.MediaMetadata;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -35,6 +42,7 @@ import android.text.TextWatcher;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -82,6 +90,19 @@ public class MainActivity extends Activity {
     private static final int RFCOMM_CHANNEL = 22;
     private static final int PAIR_REQUEST = 7;
 
+    // Media session / notification (framework only, no AndroidX)
+    private static final String MEDIA_CHANNEL_ID = "piano_playback";
+    private static final int MEDIA_NOTIFICATION_ID = 4101;
+    private static final long MEDIA_ACTIONS =
+            PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
+                    | PlaybackState.ACTION_PLAY_PAUSE
+                    | PlaybackState.ACTION_SKIP_TO_NEXT
+                    | PlaybackState.ACTION_SKIP_TO_PREVIOUS
+                    | PlaybackState.ACTION_STOP;
+
+    /** Running instance for the (system-instantiated) media receiver. */
+    static MainActivity instance;
+
     // Palette
     private static final int BG_TOP = 0xFF13151C;
     private static final int BG_BOTTOM = 0xFF090A0D;
@@ -127,6 +148,9 @@ public class MainActivity extends Activity {
     private TextView elapsedText;
     private TextView durationText;
     private TextView upNextView;
+    private LinearLayout queueLine;
+    private TextView queueView;
+    private TextView clearQueueButton;
     private ProgressView progressView;
     private IconView playIcon;
     private FrameLayout shuffleButton;
@@ -139,6 +163,19 @@ public class MainActivity extends Activity {
     private SeekBar musicSeek;
     private TextView powerButton;
     private boolean suppressSeek = false;
+    private int masterVolume = 0;
+    private long lastVolumeKeyAt = 0;
+
+    // Instrument presets
+    private LinearLayout presetsSection;
+    private LinearLayout presetRow;
+
+    // Media session / notification state (kept updated from applyMusic)
+    private MediaSession mediaSession;
+    private String currentMediaTitle = "";
+    private String currentMediaFolder = "";
+    private String currentMediaUpNext = "";
+    private long lastMediaStateAt = 0;
 
     // Library
     private TextView libraryCount;
@@ -152,6 +189,10 @@ public class MainActivity extends Activity {
     private final List<Track> shownTracks = new ArrayList<>();
     private final List<Playlist> playlists = new ArrayList<>();
     private String playlistsSignature = "";
+    private final List<Preset> instrumentPresets = new ArrayList<>();
+    private String currentPreset = null;
+    private String presetsSignature = "";
+    private final List<String> queueNames = new ArrayList<>();
     private String playlist = null;      // null = all tracks
     private String searchQuery = "";
     private Integer currentId = null;
@@ -171,6 +212,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        instance = this;
         getWindow().setStatusBarColor(0xFF0B0C10);
         getWindow().setNavigationBarColor(0xFF0B0C10);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -180,6 +222,7 @@ public class MainActivity extends Activity {
 
         buildUi();
         requestBtPermissions();
+        setupMediaSession();
         refreshDevices();
         ui.postDelayed(this::maybeAutoConnect, 900);
     }
@@ -222,6 +265,8 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        releaseMediaSession();
+        if (instance == this) instance = null;
         closeLink();
         bg.shutdownNow();
         ui.removeCallbacksAndMessages(null);
@@ -624,6 +669,30 @@ public class MainActivity extends Activity {
         add(card, upNextView, ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 0, 7, 0, 0);
 
+        queueLine = row();
+        queueView = text("", 10, MUTED, false);
+        queueView.setLetterSpacing(0.05f);
+        queueView.setMaxLines(1);
+        queueView.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams queueViewLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        queueViewLp.setMargins(0, 0, dpi(8), 0);
+        queueLine.addView(queueView, queueViewLp);
+        clearQueueButton = text("Clear", 10, ACCENT, true);
+        clearQueueButton.setLetterSpacing(0.08f);
+        clearQueueButton.setGravity(Gravity.CENTER);
+        clearQueueButton.setPadding(dpi(8), dpi(4), dpi(8), dpi(4));
+        clearQueueButton.setBackground(pressable(
+                strokeBox(0x00000000, STROKE, 10)));
+        clearQueueButton.setOnClickListener(v -> {
+            haptic(v);
+            clearQueue();
+        });
+        queueLine.addView(clearQueueButton);
+        queueLine.setVisibility(View.GONE);
+        add(card, queueLine, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 7, 0, 0);
+
         panel.addView(card, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -664,6 +733,26 @@ public class MainActivity extends Activity {
             musicAction("shuffle");
         });
         add(transport, shuffleButton, dpi(44), dpi(44));
+
+        presetsSection = column();
+        presetsSection.setBackground(rounded(SURFACE, 20));
+        presetsSection.setPadding(dpi(16), dpi(12), dpi(16), dpi(12));
+        presetsSection.setVisibility(View.GONE);
+        LinearLayout presetsHead = row();
+        presetsHead.addView(eyebrow("INSTRUMENT"));
+        presetsHead.addView(spacer());
+        presetsSection.addView(presetsHead);
+        HorizontalScrollView presetsScroll = new HorizontalScrollView(this);
+        presetsScroll.setHorizontalScrollBarEnabled(false);
+        presetsScroll.setClipToPadding(false);
+        presetRow = row();
+        presetsScroll.addView(presetRow, new HorizontalScrollView.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        add(presetsSection, presetsScroll, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 8, 0, 0);
+        add(panel, presetsSection, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 14, 0, 0);
 
         LinearLayout volume = column();
         volume.setBackground(rounded(SURFACE, 20));
@@ -854,6 +943,7 @@ public class MainActivity extends Activity {
             @Override public void onStopTrackingTouch(SeekBar sb) {
                 if (suppressSeek) return;
                 final int value = sb.getProgress();
+                if (master) masterVolume = value;
                 (master ? masterValue : musicValue).setText(value + "%");
                 bg.execute(() -> {
                     if (master) {
@@ -944,6 +1034,7 @@ public class MainActivity extends Activity {
             if (!connected) return;
             updateProgress();
             long now = SystemClock.elapsedRealtime();
+            if (now - lastMediaStateAt >= 1000) publishPlaybackState();
             if (now - lastRefreshAt > 15000) {
                 lastRefreshAt = now;
                 refreshAll(true);
@@ -952,13 +1043,311 @@ public class MainActivity extends Activity {
         }
     };
 
+    // ---------------------------------------------------------- media session
+
+    private void setupMediaSession() {
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                NotificationManager nm = (NotificationManager)
+                        getSystemService(NOTIFICATION_SERVICE);
+                if (nm != null) {
+                    nm.createNotificationChannel(new NotificationChannel(
+                            MEDIA_CHANNEL_ID, "Playback controls",
+                            NotificationManager.IMPORTANCE_LOW));
+                }
+            }
+            mediaSession = new MediaSession(this, TAG);
+            mediaSession.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS
+                    | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
+            mediaSession.setCallback(new MediaSession.Callback() {
+                @Override public void onPlay() {
+                    try {
+                        if (!playing) musicAction("play");
+                    } catch (Exception ignored) { }
+                }
+                @Override public void onPause() {
+                    try {
+                        // the server's "play" action toggles pause
+                        if (playing) musicAction("play");
+                    } catch (Exception ignored) { }
+                }
+                @Override public void onSkipToNext() {
+                    try { musicAction("next"); } catch (Exception ignored) { }
+                }
+                @Override public void onSkipToPrevious() {
+                    try { musicAction("prev"); } catch (Exception ignored) { }
+                }
+                @Override public void onStop() {
+                    try { musicAction("stop"); } catch (Exception ignored) { }
+                }
+            });
+            mediaSession.setActive(true);
+            publishPlaybackState();
+        } catch (Exception e) {
+            Log.w(TAG, "media session setup failed", e);
+            try {
+                if (mediaSession != null) mediaSession.release();
+            } catch (Exception ignored) { }
+            mediaSession = null;
+        }
+    }
+
+    private void releaseMediaSession() {
+        cancelMediaNotification();
+        try {
+            if (mediaSession != null) {
+                mediaSession.setActive(false);
+                mediaSession.release();
+            }
+        } catch (Exception ignored) { }
+        mediaSession = null;
+    }
+
+    private void hideMediaControls() {
+        cancelMediaNotification();
+        try {
+            if (mediaSession != null) {
+                long now = SystemClock.elapsedRealtime();
+                mediaSession.setPlaybackState(new PlaybackState.Builder()
+                        .setActions(MEDIA_ACTIONS)
+                        .setState(PlaybackState.STATE_STOPPED, 0, 0f, now)
+                        .build());
+                mediaSession.setMetadata(null);
+            }
+        } catch (Exception ignored) { }
+    }
+
+    /** A track is loaded while the server reports it playing or paused. */
+    private boolean hasLoadedTrack() {
+        return playing || paused;
+    }
+
+    private long currentPositionMs() {
+        long elapsed = baseElapsedMs
+                + (playing ? SystemClock.elapsedRealtime() - baseAt : 0);
+        if (durationMs > 0 && elapsed > durationMs) elapsed = durationMs;
+        return Math.max(0, elapsed);
+    }
+
+    private void publishPlaybackState() {
+        try {
+            if (mediaSession == null) return;
+            long now = SystemClock.elapsedRealtime();
+            lastMediaStateAt = now;
+            int state = playing ? PlaybackState.STATE_PLAYING
+                    : paused ? PlaybackState.STATE_PAUSED
+                    : PlaybackState.STATE_STOPPED;
+            mediaSession.setPlaybackState(new PlaybackState.Builder()
+                    .setActions(MEDIA_ACTIONS)
+                    .setState(state, currentPositionMs(),
+                            playing ? 1.0f : 0f, now)
+                    .build());
+        } catch (Exception e) {
+            Log.w(TAG, "media playback state publish failed", e);
+        }
+    }
+
+    private void updateMediaMetadata() {
+        try {
+            if (mediaSession == null) return;
+            if (!hasLoadedTrack()) {
+                mediaSession.setMetadata(null);
+                return;
+            }
+            MediaMetadata.Builder meta = new MediaMetadata.Builder();
+            if (!currentMediaTitle.isEmpty()) {
+                meta.putString(MediaMetadata.METADATA_KEY_TITLE,
+                        currentMediaTitle);
+                meta.putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE,
+                        currentMediaTitle);
+            }
+            meta.putString(MediaMetadata.METADATA_KEY_ALBUM,
+                    currentMediaFolder.isEmpty()
+                            ? "Top level" : currentMediaFolder);
+            if (durationMs > 0) {
+                meta.putLong(MediaMetadata.METADATA_KEY_DURATION,
+                        durationMs);
+            }
+            mediaSession.setMetadata(meta.build());
+        } catch (Exception e) {
+            Log.w(TAG, "media metadata update failed", e);
+        }
+    }
+
+    private void updateMediaSessionAndNotification() {
+        publishPlaybackState();
+        updateMediaMetadata();
+        updateMediaNotification();
+    }
+
+    private void updateMediaNotification() {
+        try {
+            if (mediaSession == null) return;
+            if (!connected || !hasLoadedTrack()) {
+                cancelMediaNotification();
+                return;
+            }
+            NotificationManager nm = (NotificationManager)
+                    getSystemService(NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            String title = currentMediaTitle.isEmpty()
+                    ? "Piano" : currentMediaTitle;
+            String body = !currentMediaFolder.isEmpty()
+                    ? currentMediaFolder
+                    : !currentMediaUpNext.isEmpty()
+                            ? "Up next: " + currentMediaUpNext
+                            : "Top level";
+            Notification.Action prev = new Notification.Action.Builder(
+                    android.R.drawable.ic_media_previous, "Previous",
+                    mediaPendingIntent(MediaActionReceiver.ACTION_PREV, 0))
+                    .build();
+            Notification.Action playPause = new Notification.Action.Builder(
+                    playing ? android.R.drawable.ic_media_pause
+                            : android.R.drawable.ic_media_play,
+                    playing ? "Pause" : "Play",
+                    mediaPendingIntent(
+                            MediaActionReceiver.ACTION_PLAY_PAUSE, 1))
+                    .build();
+            Notification.Action next = new Notification.Action.Builder(
+                    android.R.drawable.ic_media_next, "Next",
+                    mediaPendingIntent(MediaActionReceiver.ACTION_NEXT, 2))
+                    .build();
+            Notification notification = new Notification.Builder(
+                    this, MEDIA_CHANNEL_ID)
+                    .setSmallIcon(statPianoIcon())
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setVisibility(Notification.VISIBILITY_PUBLIC)
+                    .setCategory(Notification.CATEGORY_TRANSPORT)
+                    .setOngoing(playing)
+                    .setShowWhen(false)
+                    .setContentIntent(openAppPendingIntent())
+                    .addAction(prev)
+                    .addAction(playPause)
+                    .addAction(next)
+                    .setStyle(new Notification.MediaStyle()
+                            .setMediaSession(mediaSession.getSessionToken())
+                            .setShowActionsInCompactView(0, 1, 2))
+                    .build();
+            nm.notify(MEDIA_NOTIFICATION_ID, notification);
+        } catch (Exception e) {
+            Log.w(TAG, "media notification update failed", e);
+        }
+    }
+
+    private void cancelMediaNotification() {
+        try {
+            NotificationManager nm = (NotificationManager)
+                    getSystemService(NOTIFICATION_SERVICE);
+            if (nm != null) nm.cancel(MEDIA_NOTIFICATION_ID);
+        } catch (Exception ignored) { }
+    }
+
+    /**
+     * Small-icon resource id without an {@code R} reference: build.sh runs
+     * javac before aapt2 generates R, so resolve the drawable by name.
+     */
+    private int statPianoIcon() {
+        try {
+            int res = getResources().getIdentifier(
+                    "ic_stat_piano", "drawable", getPackageName());
+            return res != 0 ? res : android.R.drawable.ic_media_play;
+        } catch (Exception e) {
+            return android.R.drawable.ic_media_play;
+        }
+    }
+
+    private PendingIntent mediaPendingIntent(String action, int requestCode) {
+        try {
+            Intent intent = new Intent(this, MediaActionReceiver.class);
+            intent.setAction(action);
+            return PendingIntent.getBroadcast(this, requestCode, intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                            | PendingIntent.FLAG_IMMUTABLE);
+        } catch (Exception e) {
+            Log.w(TAG, "media pending intent failed", e);
+            return null;
+        }
+    }
+
+    private PendingIntent openAppPendingIntent() {
+        try {
+            Intent intent = new Intent(this, MainActivity.class);
+            intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            return PendingIntent.getActivity(this, 3, intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                            | PendingIntent.FLAG_IMMUTABLE);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Entry point for {@link MediaActionReceiver} (notification actions). */
+    void handleMediaAction(String action) {
+        try {
+            if (action == null || !connected) return;
+            if (MediaActionReceiver.ACTION_PREV.equals(action)) {
+                musicAction("prev");
+            } else if (MediaActionReceiver.ACTION_NEXT.equals(action)) {
+                musicAction("next");
+            } else if (MediaActionReceiver.ACTION_PLAY_PAUSE.equals(action)) {
+                musicAction("play"); // server toggles play/pause
+            } else if (MediaActionReceiver.ACTION_STOP.equals(action)) {
+                musicAction("stop");
+            }
+        } catch (Exception ignored) { }
+    }
+
+    // Phone volume keys drive the Pi's master volume while connected.
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP
+                || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) && connected) {
+            long now = SystemClock.uptimeMillis();
+            if (now - lastVolumeKeyAt >= 180) {
+                lastVolumeKeyAt = now;
+                int base = masterVolume;
+                if (masterSeek != null && !masterSeek.isPressed()) {
+                    base = masterSeek.getProgress();
+                }
+                int delta = keyCode == KeyEvent.KEYCODE_VOLUME_UP ? 5 : -5;
+                final int next = Math.max(0, Math.min(100, base + delta));
+                masterVolume = next;
+                if (masterSeek != null) {
+                    suppressSeek = true;
+                    masterSeek.setProgress(next);
+                    suppressSeek = false;
+                }
+                if (masterValue != null) masterValue.setText(next + "%");
+                try {
+                    bg.execute(() -> {
+                        try {
+                            sendRequest(new JSONObject()
+                                    .put("cmd", "config")
+                                    .put("sink_volume", next));
+                        } catch (JSONException ignored) {
+                            // value is always valid
+                        }
+                    });
+                } catch (Exception ignored) { }
+            }
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
     // --------------------------------------------------------- state updates
 
     private void applyState(JSONObject state) {
         if (state == null || state.has("error")) return;
+        applyInstrumentData(state);
         JSONObject config = state.optJSONObject("config");
         if (config == null) return;
-        int sink = config.optInt("sink_volume", masterSeek.getProgress());
+        int sink = config.has("sink_volume") && !config.isNull("sink_volume")
+                ? config.optInt("sink_volume", masterSeek.getProgress())
+                : config.optInt("volume", masterSeek.getProgress());
+        masterVolume = Math.max(0, Math.min(100, sink));
         if (!masterSeek.isPressed()) {
             suppressSeek = true;
             masterSeek.setProgress(sink);
@@ -1027,6 +1416,32 @@ public class MainActivity extends Activity {
                 : displayName(music.optString("up_next_name", ""));
         upNextView.setVisibility(upNext.isEmpty() ? View.GONE : View.VISIBLE);
         upNextView.setText(upNext.isEmpty() ? "" : "UP NEXT  \u00b7  " + upNext);
+
+        currentMediaTitle = name;
+        currentMediaFolder = folder;
+        currentMediaUpNext = upNext;
+        updateMediaSessionAndNotification();
+
+        // Queue (older servers omit it entirely; tolerate that).
+        JSONArray queueArray = music.optJSONArray("queue");
+        if (queueArray != null) {
+            queueNames.clear();
+            for (int i = 0; i < queueArray.length(); i++) {
+                JSONObject item = queueArray.optJSONObject(i);
+                if (item == null) continue;
+                String qname = displayName(item.optString("name", ""));
+                if (!qname.isEmpty()) queueNames.add(qname);
+            }
+            updateQueueUi(music.has("queue_count")
+                    ? music.optInt("queue_count", queueNames.size())
+                    : queueNames.size());
+        } else if (music.has("queue_count")) {
+            updateQueueUi(music.optInt("queue_count", 0));
+        }
+
+        if (music.has("instrument") || music.has("presets")) {
+            applyInstrumentData(music);
+        }
 
         int musicVolume = music.optInt("volume", musicSeek.getProgress());
         if (!musicSeek.isPressed()) {
@@ -1169,6 +1584,138 @@ public class MainActivity extends Activity {
         });
     }
 
+    // ------------------------------------------------------- presets/queue
+
+    private String presetSignatureOf(List<Preset> list, String cur) {
+        StringBuilder sig = new StringBuilder();
+        for (Preset p : list) {
+            sig.append(p.name).append(':').append(p.program).append(';');
+        }
+        return sig.append("|cur:").append(cur == null ? "" : cur).toString();
+    }
+
+    /**
+     * Accepts a state/response object carrying either
+     * {@code "instrument":{current,presets}} or a bare {@code "presets"} list.
+     * Absent lists leave the current chips untouched; an empty list hides them.
+     */
+    private void applyInstrumentData(JSONObject obj) {
+        try {
+            if (obj == null) return;
+            JSONObject src = obj.optJSONObject("instrument");
+            JSONObject effective = src != null ? src : obj;
+            if (effective.has("current") && !effective.isNull("current")) {
+                currentPreset = effective.optString("current", currentPreset);
+            }
+            JSONArray arr = effective.optJSONArray("presets");
+            if (arr == null) arr = obj.optJSONArray("presets");
+            if (arr != null) {
+                List<Preset> parsed = new ArrayList<>();
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject item = arr.optJSONObject(i);
+                    if (item == null) continue;
+                    String pname = item.optString("name", "");
+                    if (pname.isEmpty()) continue;
+                    parsed.add(new Preset(pname, item.optInt("program", 0)));
+                }
+                String sig = presetSignatureOf(parsed, currentPreset);
+                if (!sig.equals(presetsSignature)) {
+                    presetsSignature = sig;
+                    instrumentPresets.clear();
+                    instrumentPresets.addAll(parsed);
+                    rebuildPresetChips();
+                }
+            } else if (effective.has("current")) {
+                String sig = presetSignatureOf(instrumentPresets, currentPreset);
+                if (!sig.equals(presetsSignature)) {
+                    presetsSignature = sig;
+                    rebuildPresetChips();
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "instrument data parse failed", e);
+        }
+    }
+
+    private void rebuildPresetChips() {
+        if (presetRow == null || presetsSection == null) return;
+        presetRow.removeAllViews();
+        if (instrumentPresets.isEmpty()) {
+            presetsSection.setVisibility(View.GONE);
+            return;
+        }
+        presetsSection.setVisibility(View.VISIBLE);
+        for (Preset preset : instrumentPresets) {
+            boolean selected = Objects.equals(currentPreset, preset.name);
+            TextView chip = text(preset.name, 11.5f,
+                    selected ? ACCENT_INK : 0xFFAFB4C2, true);
+            chip.setLetterSpacing(0.02f);
+            chip.setPadding(dpi(13), dpi(8), dpi(13), dpi(8));
+            chip.setBackground(pressable(
+                    rounded(selected ? ACCENT : SURFACE_HIGH, 18)));
+            final String presetName = preset.name;
+            chip.setOnClickListener(v -> {
+                haptic(v);
+                selectPreset(presetName);
+            });
+            add(presetRow, chip, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 0, 8, 0);
+        }
+    }
+
+    private void selectPreset(String name) {
+        if (!connected || name == null) return;
+        bg.execute(() -> {
+            JSONObject reply = sendRequest(req("cmd", "instrument",
+                    "preset", name));
+            if (reply != null) {
+                ui.post(() -> {
+                    if (reply.has("error") && !reply.isNull("error")) {
+                        toast(reply.optString("error"));
+                    }
+                    applyInstrumentData(reply);
+                });
+            }
+        });
+    }
+
+    private void updateQueueUi(int count) {
+        if (queueLine == null || queueView == null) return;
+        int shown = Math.max(count, queueNames.size());
+        if (shown <= 0) {
+            queueLine.setVisibility(View.GONE);
+            queueView.setText("");
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("Queue (").append(shown).append(')');
+        if (!queueNames.isEmpty()) {
+            sb.append(": ");
+            for (int i = 0; i < queueNames.size(); i++) {
+                if (i > 0) sb.append(", ");
+                sb.append(queueNames.get(i));
+            }
+        }
+        queueView.setText(sb.toString());
+        queueLine.setVisibility(View.VISIBLE);
+    }
+
+    private void queueAdd(int trackId) {
+        if (!connected) return;
+        bg.execute(() -> {
+            JSONObject snap = sendMusic("queue_add", null, trackId);
+            if (snap != null) ui.post(() -> applyMusic(snap));
+        });
+    }
+
+    private void clearQueue() {
+        if (!connected) return;
+        bg.execute(() -> {
+            JSONObject snap = sendMusic("queue_clear", null, null);
+            if (snap != null) ui.post(() -> applyMusic(snap));
+        });
+    }
+
     private void selectTrack(Track track) {
         currentId = track.id;
         trackAdapter.notifyDataSetChanged();
@@ -1234,6 +1781,7 @@ public class MainActivity extends Activity {
         }
         ui.removeCallbacks(ticker);
         if (show) ui.post(ticker);
+        if (!show) hideMediaControls();
         updateChrome();
     }
 
@@ -1513,15 +2061,21 @@ public class MainActivity extends Activity {
     }
 
     private void requestBtPermissions() {
-        if (Build.VERSION.SDK_INT < 31) return;
         List<String> wanted = new ArrayList<>();
-        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
-                != PackageManager.PERMISSION_GRANTED) {
-            wanted.add(Manifest.permission.BLUETOOTH_CONNECT);
+        if (Build.VERSION.SDK_INT >= 31) {
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                    != PackageManager.PERMISSION_GRANTED) {
+                wanted.add(Manifest.permission.BLUETOOTH_CONNECT);
+            }
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)
+                    != PackageManager.PERMISSION_GRANTED) {
+                wanted.add(Manifest.permission.BLUETOOTH_SCAN);
+            }
         }
-        if (checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)
-                != PackageManager.PERMISSION_GRANTED) {
-            wanted.add(Manifest.permission.BLUETOOTH_SCAN);
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+            wanted.add(Manifest.permission.POST_NOTIFICATIONS);
         }
         if (!wanted.isEmpty()) {
             requestPermissions(wanted.toArray(new String[0]), 1);
@@ -1642,6 +2196,16 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static final class Preset {
+        final String name;
+        final int program;
+
+        Preset(String name, int program) {
+            this.name = name;
+            this.program = program;
+        }
+    }
+
     private static final class Playlist {
         final String name;
         final int count;
@@ -1657,6 +2221,7 @@ public class MainActivity extends Activity {
             TextView number;
             TextView title;
             TextView folder;
+            TextView queueButton;
         }
 
         @Override public int getCount() {
@@ -1701,6 +2266,19 @@ public class MainActivity extends Activity {
                 titles.addView(holder.folder, folderLp);
                 item.addView(titles);
 
+                holder.queueButton = text("+ Queue", 10.5f, ACCENT, true);
+                holder.queueButton.setLetterSpacing(0.04f);
+                holder.queueButton.setGravity(Gravity.CENTER);
+                holder.queueButton.setPadding(dpi(9), dpi(5), dpi(9), dpi(5));
+                holder.queueButton.setBackground(pressable(
+                        strokeBox(0x00000000, STROKE, 10)));
+                LinearLayout.LayoutParams queueButtonLp =
+                        new LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT);
+                queueButtonLp.setMargins(dpi(8), 0, 0, 0);
+                item.addView(holder.queueButton, queueButtonLp);
+
                 item.setTag(holder);
                 convertView = item;
             } else {
@@ -1714,6 +2292,14 @@ public class MainActivity extends Activity {
             holder.title.setText(track.name);
             holder.title.setTextColor(current ? ACCENT : 0xFFE7E5DE);
             holder.folder.setText(track.folder.isEmpty() ? "Top level" : track.folder);
+            if (holder.queueButton != null) {
+                // A clickable child consumes the tap, so the row's
+                // select-on-click does not fire and playback is unchanged.
+                holder.queueButton.setOnClickListener(v -> {
+                    haptic(v);
+                    queueAdd(track.id);
+                });
+            }
             return convertView;
         }
     }

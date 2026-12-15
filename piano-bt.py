@@ -151,6 +151,12 @@ def handle_request(req):
     if cmd == "config":
         body = {k: v for k, v in req.items() if k != "cmd"}
         return api_call("/api/config", body)
+    if cmd == "instrument":
+        body = {}
+        for key in ("preset", "program"):
+            if key in req:
+                body[key] = req[key]
+        return api_call("/api/instrument", body)
     if cmd == "service":
         return api_call("/api/service", {"action": req.get("action", "")})
     if cmd == "power":

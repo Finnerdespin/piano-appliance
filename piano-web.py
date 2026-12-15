@@ -52,6 +52,59 @@ SOUNDFONT_DIRS = (
 SERVICE = "piano.service"
 OUTPUT_MATCH = "Piano"
 MAX_UPLOAD = 512 * 1024 * 1024
+INSTRUMENT_PRESETS = [
+    {"name": "Grand Piano", "program": 0},
+    {"name": "Bright Piano", "program": 1},
+    {"name": "Electric Piano", "program": 4},
+    {"name": "Harpsichord", "program": 6},
+    {"name": "Drawbar Organ", "program": 16},
+    {"name": "Church Organ", "program": 19},
+    {"name": "Strings", "program": 48},
+    {"name": "Choir", "program": 52},
+    {"name": "Flute", "program": 73},
+]
+
+
+def _preset_by_name(name):
+    if not isinstance(name, str):
+        return None
+    for preset in INSTRUMENT_PRESETS:
+        if preset["name"] == name:
+            return dict(preset)
+    return None
+
+
+def _preset_by_program(program):
+    try:
+        program = int(program)
+    except (TypeError, ValueError):
+        return None
+    for preset in INSTRUMENT_PRESETS:
+        if preset["program"] == program:
+            return dict(preset)
+    return None
+
+
+def _instrument_state(cfg=None):
+    """{"current", "program", "presets"} derived from the saved config."""
+    if cfg is None:
+        cfg = load_config()
+    stored = cfg.get("instrument_preset", "Grand Piano")
+    preset = _preset_by_name(stored)
+    if preset is not None:
+        current, program = preset["name"], preset["program"]
+    else:
+        match = (re.fullmatch(r"Program (\d{1,3})", stored.strip())
+                 if isinstance(stored, str) else None)
+        if match and 0 <= int(match.group(1)) <= 127:
+            program = int(match.group(1))
+            current = f"Program {program}"
+        else:
+            current, program = "Grand Piano", 0
+    return {"current": current, "program": program,
+            "presets": [dict(p) for p in INSTRUMENT_PRESETS]}
+
+
 DEFAULTS = {
     "soundfont": "/usr/share/sounds/sf3/MuseScore_General_Full.sf3",
     "gain": 0.7,
@@ -62,6 +115,7 @@ DEFAULTS = {
     "music_volume": 100,      # persisted music (ffplay) volume %
     "piano_volume": 100,      # FluidSynth stream volume % (piano-only gain)
     "power": "on",            # whole appliance: "on" | "off" (synth stopped)
+    "instrument_preset": "Grand Piano",
 }
 
 os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
@@ -167,6 +221,14 @@ def load_config():
         cfg["volume_mode"] = "master"
     if cfg.get("power") not in ("on", "off"):
         cfg["power"] = "on"
+    stored = cfg.get("instrument_preset")
+    if _preset_by_name(stored) is None:
+        match = (re.fullmatch(r"Program (\d{1,3})", stored.strip())
+                 if isinstance(stored, str) else None)
+        if match and 0 <= int(match.group(1)) <= 127:
+            cfg["instrument_preset"] = f"Program {int(match.group(1))}"
+        else:
+            cfg["instrument_preset"] = "Grand Piano"
     return cfg
 
 
@@ -312,6 +374,7 @@ def status():
         "volume": volume,
         "mute": mute,
         "config": cfg,
+        "instrument": _instrument_state(cfg),
         "soundfont_name": os.path.basename(cfg.get("soundfont", "")) or "?",
         "wifi_hotspot": _wifi_hotspot_active(),
         "bluetooth": _bluetooth_enabled(),
@@ -365,11 +428,27 @@ def api_state():
     return status()
 
 
+def _reapply_instrument_later():
+    """Re-send the saved instrument program shortly after the synth
+    (re)starts, so the preset survives service restarts. Best effort."""
+    def _later():
+        try:
+            time.sleep(1.5)
+            program = _instrument_state()["program"]
+            send_midi(mido.Message("program_change", program=program,
+                                   channel=0))
+        except Exception:                    # noqa: BLE001 - best effort
+            pass
+    threading.Thread(target=_later, daemon=True).start()
+
+
 def api_service(action):
     if action not in ("start", "stop", "restart"):
         raise ValueError("action must be start, stop or restart")
     rc, out, err = userctl(action, SERVICE, timeout=90)
     time.sleep(0.5)
+    if rc == 0 and action in ("start", "restart"):
+        _reapply_instrument_later()
     return {"ok": rc == 0, "message": (out or err).strip() or action}
 
 
@@ -430,6 +509,7 @@ def api_power(body=None):
         save_config(cfg)
     else:
         userctl("start", SERVICE)
+        _reapply_instrument_later()
         if _power_was_playing:
             _player_play_toggle()        # resume only if playing at off
         _power_was_playing = False
@@ -572,6 +652,37 @@ def api_midi(body):
     return {"ok": True}
 
 
+def api_instrument(body=None):
+    """Set the channel-0 instrument by preset name or raw GM program."""
+    body = body or {}
+    if body.get("preset") is not None:
+        preset = _preset_by_name(str(body["preset"]).strip())
+        if preset is None:
+            raise ValueError(f"unknown preset: {body['preset']!r}")
+        program = preset["program"]
+        name = preset["name"]
+    elif body.get("program") is not None:
+        if isinstance(body["program"], bool):
+            raise ValueError("program must be a number 0-127")
+        try:
+            program = int(body["program"])
+        except (TypeError, ValueError):
+            raise ValueError("program must be a number 0-127") from None
+        if not 0 <= program <= 127:
+            raise ValueError("program must be a number 0-127")
+        matched = _preset_by_program(program)
+        name = matched["name"] if matched else f"Program {program}"
+    else:
+        raise ValueError('preset or program required')
+    api_midi({"type": "program_change", "program": program, "channel": 0})
+    cfg = load_config()
+    cfg["instrument_preset"] = name
+    save_config(cfg)
+    instrument = _instrument_state(cfg)
+    return {"ok": True, "instrument": instrument,
+            "presets": instrument["presets"]}
+
+
 def api_upload(handler):
     name = os.path.basename(handler.headers.get("X-Filename", ""))
     if not name.lower().endswith((".sf2", ".sf3")):
@@ -649,7 +760,11 @@ def api_music(body):
     action = str(body.get("action", ""))
     if action in ("select", "delete"):
         return _player.handle(action, body.get("id"))
-    if action in ("shuffle", "repeat", "volume", "playlist", "seek"):
+    if action == "queue_add":
+        return _player.handle(
+            action, value=body.get("value", body.get("id")))
+    if action in ("shuffle", "repeat", "volume", "playlist", "seek",
+                  "queue_remove"):
         result = _player.handle(action, value=body.get("value"))
         if action == "volume":
             cfg = load_config()
@@ -1122,6 +1237,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(api_config(self._body()))
             elif self.path == "/api/midi":
                 self._json(api_midi(self._body()))
+            elif self.path == "/api/instrument":
+                self._json(api_instrument(self._body()))
             elif self.path == "/api/upload":
                 self._json(api_upload(self))
             elif self.path == "/api/music":
@@ -1298,6 +1415,11 @@ PAGE = r"""<!doctype html>
       <div class="row" style="margin-top:12px">
         <button onclick="chord()">Test chord</button>
         <button onclick="panic()">All notes off</button>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <label class="hint" style="margin:0" for="instrument-preset">Instrument</label>
+        <select id="instrument-preset" onchange="setInstrument(this.value)"></select>
+        <span class="hint" id="instrument-current" style="margin:0"></span>
       </div>
       <div class="hint">Click/tap the keys. Computer keys: <b>A W S E D F T G Y H U J K</b>.</div>
     </div>
@@ -1543,6 +1665,28 @@ async function refreshAll() {
       : 'not on the Pi yet (run a self-update)';
 
     $('sf-current').textContent = 'Soundfont: ' + s.soundfont_name;
+    const inst = s.instrument || {};
+    const instSel = $('instrument-preset');
+    if (instSel && inst.presets) {
+      const presets = inst.presets;
+      const known = presets.some(p => p.name === inst.current);
+      const sig = presets.map(p => p.name + ':' + p.program).join('|')
+        + '|' + (known ? '' : (inst.current || ''));
+      if (instSel.dataset.sig !== sig) {
+        instSel.dataset.sig = sig;
+        instSel.innerHTML = (known ? '' :
+          `<option value="__current__">${esc(inst.current || 'Program')}</option>`)
+          + presets.map(p => `<option value="${esc(p.name)}">${esc(p.name)}</option>`).join('');
+      }
+      if (document.activeElement !== instSel) {
+        instSel.value = known ? inst.current : '__current__';
+      }
+    }
+    const instCur = $('instrument-current');
+    if (instCur) {
+      instCur.textContent = inst.current
+        ? 'Current: ' + inst.current + ' (program ' + inst.program + ')' : '';
+    }
     $('gain').value = s.config.gain;
     $('v-gain').textContent = Number(s.config.gain).toFixed(2);
     $('vol').value = s.config.sink_volume;
@@ -1583,6 +1727,16 @@ async function svc(action) {
     setTimeout(refreshAll, 800);
     setTimeout(refreshAll, 6000);
   } catch (e) { toast(e.message, true); }
+}
+
+async function setInstrument(name) {
+  if (!name || name === '__current__') return;
+  try {
+    const r = await api('/api/instrument', {preset: name});
+    const cur = (r.instrument && r.instrument.current) || name;
+    toast('Instrument: ' + cur);
+    refreshAll();
+  } catch (e) { toast(e.message, true); refreshAll(); }
 }
 
 async function applyGain() {
