@@ -206,6 +206,8 @@ public class MainActivity extends Activity {
     private TextView volMasterPill;
     private TextView volPianoPill;
     private TextView volMusicPill;
+    private TextView[] crossfadePills;
+    private int crossfadeSeconds = 5;
     private String volumeMode = "master";
     private String displayMode = "song";
     private TextView powerButton;
@@ -1149,6 +1151,32 @@ public class MainActivity extends Activity {
         setVolumeModeUi(volumeMode);
         setChimeUi(chimeOn);
 
+        LinearLayout crossfadeRow = row();
+        TextView crossfadeLabel = text("CROSSFADE", 9.5f, MUTED, true);
+        crossfadeLabel.setLetterSpacing(0.16f);
+        crossfadeRow.addView(crossfadeLabel, new LinearLayout.LayoutParams(dpi(64),
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        final int[] crossfadeValues = {0, 2, 5, 10, 15};
+        final String[] crossfadeNames = {"Off", "2s", "5s", "10s", "15s"};
+        crossfadePills = new TextView[crossfadeValues.length];
+        for (int i = 0; i < crossfadeValues.length; i++) {
+            final int secs = crossfadeValues[i];
+            TextView pill = segmentPill(crossfadeNames[i]);
+            crossfadePills[i] = pill;
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) lp.setMargins(dpi(8), 0, 0, 0);
+            crossfadeRow.addView(pill, lp);
+            pill.setOnClickListener(v -> {
+                haptic(v);
+                setCrossfade(secs);
+            });
+        }
+        add(volume, crossfadeRow, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 2, 0, 2);
+        setCrossfadeUi(crossfadeSeconds);
+
         LinearLayout system = row();
         powerButton = text("POWER OFF", 10.5f, MUTED, true);
         powerButton.setLetterSpacing(0.14f);
@@ -2012,6 +2040,7 @@ public class MainActivity extends Activity {
         }
         if (config.has("volume_mode") && !config.isNull("volume_mode")) {
             setVolumeModeUi(config.optString("volume_mode", "master"));
+            setCrossfadeUi(config.optInt("crossfade_seconds", 5));
         }
         setPowerUi("off".equals(config.optString("power", "on")));
     }
@@ -2620,6 +2649,27 @@ public class MainActivity extends Activity {
                     }
                     setVolumeModeUi(applied);
                 });
+            }
+        });
+    }
+
+    private void setCrossfadeUi(int secs) {
+        crossfadeSeconds = secs;
+        if (crossfadePills == null) return;
+        final int[] values = {0, 2, 5, 10, 15};
+        for (int i = 0; i < crossfadePills.length && i < values.length; i++) {
+            styleSegment(crossfadePills[i], values[i] == secs);
+        }
+    }
+
+    private void setCrossfade(int secs) {
+        if (!connected) return;
+        setCrossfadeUi(secs);
+        bg.execute(() -> {
+            JSONObject reply = sendRequest(req("cmd", "config",
+                    "crossfade_seconds", secs));
+            if (reply != null && reply.has("error")) {
+                ui.post(() -> toast(reply.optString("error")));
             }
         });
     }

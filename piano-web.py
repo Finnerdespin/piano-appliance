@@ -117,6 +117,7 @@ DEFAULTS = {
     "display": "song",        # A49 OLED: "song" (now playing) or "off"
     "volume_mode": "master",  # pad +5%/−5% keys steer: master | piano | music
     "music_volume": 100,      # persisted music (ffplay) volume %
+    "crossfade_seconds": 5,   # track crossfade overlap seconds (0 = off)
     "piano_volume": 100,      # FluidSynth stream volume % (piano-only gain)
     "power": "on",            # whole appliance: "on" | "off" (synth stopped)
     "instrument_preset": "Grand Piano",
@@ -251,6 +252,7 @@ def save_config(cfg):
 
 # Restore the persisted music volume into the player (survives web restarts).
 _player.set_volume(load_config().get("music_volume", 100))
+_player.set_crossfade_seconds(load_config().get("crossfade_seconds", 5))
 
 
 def soundfonts():
@@ -624,6 +626,15 @@ def api_config(body):
             raise ValueError("volume must be 0..100")
         cfg["sink_volume"] = vol
         run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{vol}%"])
+        changed = True
+
+    if "crossfade_seconds" in body:
+        try:
+            secs = int(body["crossfade_seconds"])
+        except (TypeError, ValueError):
+            raise ValueError("crossfade_seconds must be a number") from None
+        cfg["crossfade_seconds"] = max(0, min(30, secs))
+        _player.set_crossfade_seconds(cfg["crossfade_seconds"])
         changed = True
 
     if "piano_volume" in body:
@@ -1726,6 +1737,14 @@ PAGE = r"""<!doctype html>
              oninput="$('music-vol-v').textContent=this.value+'%'"
              onchange="setMusicVolume(this.value)">
       <span class="hint" id="music-vol-v" style="margin:0">100%</span>
+      <label class="hint" style="margin:0">Crossfade</label>
+      <select id="music-crossfade" onchange="setCrossfade(this.value)">
+        <option value="0">Off</option>
+        <option value="2">2s</option>
+        <option value="5">5s</option>
+        <option value="10">10s</option>
+        <option value="15">15s</option>
+      </select>
     </div>
     <input type="text" id="music-search" placeholder="Search tracks…" style="width:100%; margin-bottom:10px"
            oninput="if (musicState) renderMusic(musicState)">
@@ -2214,13 +2233,18 @@ function renderMusic(s) {
   }
   const upEl = $('music-upnext');
   if (upEl) {
-    upEl.textContent = s.up_next_name ? 'Up next: ' + s.up_next_name : '';
+    upEl.textContent = s.fading ? 'Crossfading…'
+      : (s.up_next_name ? 'Up next: ' + s.up_next_name : '');
   }
   // music volume slider + playlist select (rebuilt only when options change)
   const volEl = $('music-vol');
   if (volEl && document.activeElement !== volEl) {
     volEl.value = s.volume == null ? 100 : s.volume;
     $('music-vol-v').textContent = volEl.value + '%';
+  }
+  const xfSel = $('music-crossfade');
+  if (xfSel && document.activeElement !== xfSel && s.crossfade_s != null) {
+    xfSel.value = String(s.crossfade_s);
   }
   const plSel = $('music-playlist');
   if (plSel) {
@@ -2455,6 +2479,14 @@ async function cycleRepeat() {
 
 async function setMusicVolume(v) {
   musicAction('volume', parseInt(v, 10));
+}
+
+async function setCrossfade(v) {
+  try {
+    await api('/api/config', {crossfade_seconds: parseInt(v, 10)});
+    toast(parseInt(v, 10) ? 'Crossfade ' + v + 's' : 'Crossfade off');
+  } catch (e) { toast(e.message, true); }
+  refreshAll();
 }
 
 async function setPlaylist(v) {

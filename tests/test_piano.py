@@ -93,7 +93,10 @@ def make_player(testcase, files=("alpha.mp3", "bravo.mp3", "charlie.mp3")):
     music_player.MusicPlayer._mount_removable_best_effort = lambda self: None
     player = music_player.MusicPlayer()
 
-    def fake_spawn(path, start_sec=0):
+    player._spawn_volumes = []
+
+    def fake_spawn(path, start_sec=0, volume=None):
+        player._spawn_volumes.append(volume)
         player._proc = FakeProc()
         player._paused = False
         player._paused_since = None
@@ -155,6 +158,59 @@ class MusicPlayerTests(unittest.TestCase):
         self.assertEqual(player._duration_for(probe_path), 12.5)
         self.assertEqual(player._disk_duration(probe_path), 12.5)
         self.assertEqual(len(calls), 2)
+
+    def test_stream_index_for_pid(self):
+        entries = [
+            {"index": 7, "properties": {"application.name": "FluidSynth"}},
+            {"index": 9, "properties": {"application.name": "ffplay",
+                                       "application.process.id": "111"}},
+            {"index": 10, "properties": {"application.name": "ffplay",
+                                        "application.process.id": "222"}},
+        ]
+        self.assertEqual(music_player._stream_index_for_pid(entries, 222), 10)
+        self.assertEqual(music_player._stream_index_for_pid(entries, "111"), 9)
+        self.assertIsNone(music_player._stream_index_for_pid(entries[:1], 111))
+        # Unknown pid falls back to the first ffplay stream.
+        self.assertEqual(music_player._stream_index_for_pid(entries, 999), 9)
+
+    def test_crossfade_starts_near_end_and_stop_cancels_it(self):
+        player, _ = make_player(self)
+        with player._lock:
+            for t in player._tracks:
+                t["duration"] = 100.0
+        first = player.snapshot()["tracks"][0]
+        player.handle("select", first["id"])
+        with player._lock:
+            player._started_at = time.monotonic() - 97.0
+            player._maybe_crossfade_locked()
+            self.assertIsNotNone(player._fade)
+            self.assertEqual(player._index, 1)
+            out_proc = player._fade["out_proc"]
+        self.assertEqual(player._spawn_volumes[-1], 0)  # incoming starts silent
+        self.assertFalse(out_proc.dead)
+        player.handle("stop")
+        self.assertTrue(out_proc.dead)
+        self.assertFalse(player.snapshot()["fading"])
+
+    def test_crossfade_disabled_and_repeat_one_never_fade(self):
+        player, _ = make_player(self)
+        with player._lock:
+            for t in player._tracks:
+                t["duration"] = 100.0
+        first = player.snapshot()["tracks"][0]
+        player.handle("select", first["id"])
+        player.set_crossfade_seconds(0)
+        with player._lock:
+            player._started_at = time.monotonic() - 99.0
+            player._maybe_crossfade_locked()
+            self.assertIsNone(player._fade)
+            self.assertEqual(player._index, 0)
+        player.handle("repeat", value="one")
+        player.set_crossfade_seconds(5)
+        with player._lock:
+            player._maybe_crossfade_locked()
+            self.assertIsNone(player._fade)
+            self.assertEqual(player._index, 0)
 
     def test_up_next_sequential_and_repeat_all(self):
         player, _ = make_player(self)
@@ -1103,6 +1159,24 @@ class VolumeModeTests(unittest.TestCase):
         self.assertIn("piano_volume_applied", result)
         with self.assertRaises(ValueError):
             web.api_config({"piano_volume": 101})
+
+    def test_api_config_crossfade_seconds_clamps_and_applies(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        web = self.web
+        old_path, old_dir = web.CONFIG_PATH, web.CONFIG_DIR
+        web.CONFIG_PATH = os.path.join(tmp.name, "config.json")
+        web.CONFIG_DIR = tmp.name
+        self.addCleanup(setattr, web, "CONFIG_PATH", old_path)
+        self.addCleanup(setattr, web, "CONFIG_DIR", old_dir)
+        web.api_config({"crossfade_seconds": 10})
+        self.assertEqual(web.load_config()["crossfade_seconds"], 10)
+        self.assertEqual(web._player.snapshot()["crossfade_s"], 10)
+        web.api_config({"crossfade_seconds": 99})
+        self.assertEqual(web.load_config()["crossfade_seconds"], 30)
+        with self.assertRaises(ValueError):
+            web.api_config({"crossfade_seconds": "soon"})
+        web.api_config({"crossfade_seconds": 5})  # restore default
 
     def test_reset_defaults_restores_everything(self):
         tmp = tempfile.TemporaryDirectory()

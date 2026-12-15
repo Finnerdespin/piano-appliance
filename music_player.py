@@ -97,6 +97,30 @@ def _run(cmd, timeout=10):
         return 1, "", str(exc)
 
 
+def _stream_index_for_pid(entries, pid):
+    """Sink-input index for the stream owned by `pid`, or None.
+
+    Matches PipeWire's application.process.id (a string in pactl JSON).
+    Falls back to the first ffplay stream when pid is None/unknown so
+    single-stream volume control keeps working on setups without the
+    property.
+    """
+    ffplay_index = None
+    for entry in entries or []:
+        props = entry.get("properties") or {}
+        ident = " ".join(str(props.get(k, "")) for k in
+                         ("application.name", "application.process.binary",
+                          "media.name", "application.icon_name"))
+        if "ffplay" not in ident.lower():
+            continue
+        if ffplay_index is None:
+            ffplay_index = entry.get("index")
+        if pid is not None and \
+                str(props.get("application.process.id", "")) == str(pid):
+            return entry.get("index")
+    return ffplay_index
+
+
 def _is_audio(name):
     return os.path.splitext(name)[1].lower() in AUDIO_EXTS
 
@@ -134,6 +158,8 @@ class MusicPlayer:
         self._duration_disk_cache = {}  # path -> {size, mtime, duration}
         self._duration_lock = threading.Lock()
         self._duration_failed_at = {}  # path -> monotonic of last failed probe
+        self._crossfade_seconds = 5     # overlap fade length; 0 = off
+        self._fade = None               # active crossfade state or None
         self._last_saved = 0.0
         self._save_interval = 5.0     # seconds between position checkpoints
         os.makedirs(MUSIC_DIR, exist_ok=True)
@@ -163,6 +189,14 @@ class MusicPlayer:
         with self._lock:
             try:
                 self._volume = max(0, min(100, int(float(value))))
+            except (TypeError, ValueError):
+                pass
+
+    def set_crossfade_seconds(self, value):
+        """Set the crossfade overlap in seconds (0 = off, clamped 0..30)."""
+        with self._lock:
+            try:
+                self._crossfade_seconds = max(0, min(30, int(float(value))))
             except (TypeError, ValueError):
                 pass
 
@@ -976,29 +1010,40 @@ class MusicPlayer:
             with self._loudness_lock:
                 self._loudness_analyzing.discard(path)
 
-    def _apply_sink_volume_locked(self):
-        """Set the ffplay stream volume live via pactl; True on success."""
-        rc, out, _ = _run(["pactl", "-f", "json", "list", "sink-inputs"], timeout=3)
+    def _set_stream_volume(self, pid, pct):
+        """Set one ffplay stream's volume via pactl; True on success.
+
+        Safe to call without the player lock (subprocess only), which is
+        how the crossfade ramp thread uses it.
+        """
+        rc, out, _ = _run(["pactl", "-f", "json", "list", "sink-inputs"],
+                          timeout=3)
         if rc != 0 or not out.strip():
             return False
         try:
             entries = json.loads(out)
         except ValueError:
             return False
-        for entry in entries or []:
-            props = entry.get("properties") or {}
-            ident = " ".join(str(props.get(k, "")) for k in
-                             ("application.name", "application.process.binary",
-                              "media.name", "application.icon_name"))
-            if "ffplay" in ident.lower():
-                idx = entry.get("index")
-                if idx is None:
-                    return False
-                rc2, _, _ = _run(
-                    ["pactl", "set-sink-input-volume", str(idx),
-                     f"{self._effective_volume_locked()}%"], timeout=3)
-                return rc2 == 0
-        return False
+        idx = _stream_index_for_pid(entries, pid)
+        if idx is None:
+            return False
+        rc2, _, _ = _run(
+            ["pactl", "set-sink-input-volume", str(idx), f"{int(pct)}%"],
+            timeout=3)
+        return rc2 == 0
+
+    def _apply_sink_volume_locked(self):
+        """Set the current ffplay stream volume live via pactl; True on success.
+
+        While a crossfade is running the fade thread owns both streams'
+        volumes, so this is a no-op (returns True) to avoid fighting it;
+        volume/duck changes made meanwhile apply when the fade completes.
+        """
+        if self._fade is not None:
+            return True
+        proc = self._proc
+        pid = proc.pid if proc is not None else None
+        return self._set_stream_volume(pid, self._effective_volume_locked())
 
     def track(self, track_id):
         """Return a copy of one track (for downloads), or None."""
@@ -1106,6 +1151,8 @@ class MusicPlayer:
             "elapsed_s": round(self._elapsed_locked(), 1) if proc_alive else 0.0,
             "duration_s": (round(cur["duration"], 1)
                            if cur and cur.get("duration") else None),
+            "crossfade_s": self._crossfade_seconds,
+            "fading": self._fade is not None,
             "playlist": self._playlist,
             "playlist_digit": self._playlist_digit_locked(folders),
             "playlists": folders,
@@ -1227,14 +1274,9 @@ class MusicPlayer:
             return self._tracks[self._index]
         return None
 
-    def _stop_locked(self):
-        proc = self._proc
-        was_paused = self._paused
-        self._proc = None
-        self._paused = False
-        self._ducked = False
-        self._started_at = None
-        self._paused_since = None
+    @staticmethod
+    def _terminate_proc(proc, was_paused=False):
+        """Terminate a player process (SIGCONT first when stopped)."""
         if proc is None:
             return
         if was_paused:
@@ -1259,15 +1301,36 @@ class MusicPlayer:
             except Exception:
                 pass
 
-    def _spawn_locked(self, path, start_sec=0):
+    def _stop_locked(self):
+        proc = self._proc
+        was_paused = self._paused
+        fade = self._fade
+        self._fade = None
+        if fade is not None:
+            fade["cancelled"] = True
+        self._proc = None
+        self._paused = False
+        self._ducked = False
+        self._started_at = None
+        self._paused_since = None
+        if fade is not None:
+            self._terminate_proc(fade.get("out_proc"), was_paused)
+        self._terminate_proc(proc, was_paused)
+
+    def _spawn_locked(self, path, start_sec=0, volume=None):
         for t in self._tracks:
             if t["path"] == path:
                 self._note_duration_locked(t)
                 break
-        # Effective volume uses the ducked state at spawn time (before the
-        # fresh spawn clears _ducked below); callers that restore a duck
-        # re-apply the sink volume afterwards.
-        effective_volume = self._effective_volume_locked()
+        if volume is None:
+            # Effective volume uses the ducked state at spawn time (before
+            # the fresh spawn clears _ducked below); callers that restore
+            # a duck re-apply the sink volume afterwards.
+            effective_volume = self._effective_volume_locked()
+        else:
+            # Explicit spawn volume (crossfade spawns the incoming track
+            # silent and ramps it up via pactl).
+            effective_volume = max(0, min(150, int(volume)))
         cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error",
                "-volume", str(effective_volume)]
         if start_sec > 0:
@@ -1342,6 +1405,12 @@ class MusicPlayer:
                 self._paused = False
                 self._start_current_locked(restart=True)
                 return
+            fade = self._fade
+            if fade is not None and fade.get("out_pid"):
+                try:
+                    os.kill(fade["out_pid"], signal.SIGCONT)
+                except OSError:
+                    pass
             if self._paused_since is not None and self._started_at is not None:
                 self._started_at += time.monotonic() - self._paused_since
             self._paused_since = None
@@ -1349,8 +1418,14 @@ class MusicPlayer:
             self._ducked = False
             self._apply_sink_volume_locked()
         else:
+            fade = self._fade
             try:
                 os.kill(proc.pid, signal.SIGSTOP)
+                if fade is not None and fade.get("out_pid"):
+                    try:
+                        os.kill(fade["out_pid"], signal.SIGSTOP)
+                    except OSError:
+                        pass
             except OSError:
                 self._proc = None
                 self._paused = False
@@ -1359,6 +1434,124 @@ class MusicPlayer:
             self._paused_since = time.monotonic()
             self._paused = True
             self._ducked = False
+
+    def _cancel_fade_locked(self):
+        """Abort an active crossfade, keeping the incoming track playing
+        at full volume (the outgoing stream is terminated)."""
+        fade = self._fade
+        if fade is None:
+            return
+        fade["cancelled"] = True
+        self._fade = None
+        self._terminate_proc(fade.get("out_proc"), self._paused)
+        self._apply_sink_volume_locked()
+
+    def _maybe_crossfade_locked(self):
+        """Start an overlap crossfade when the current track is about to
+        end naturally and a next track exists.  Called from _poll_end
+        with the player lock held, current process alive and unpaused.
+        """
+        if self._fade is not None:
+            return
+        fade_s = self._crossfade_seconds or 0
+        if fade_s <= 0:
+            return
+        cur = self._current_locked()
+        if cur is None or not cur.get("duration"):
+            return
+        remaining = float(cur["duration"]) - self._elapsed_locked()
+        # _poll_end ticks every 0.5s; trigger inside the fade window.
+        if remaining <= 0 or remaining > fade_s + 0.5:
+            return
+        next_index, _ = self._peek_next_locked()
+        if next_index is None or next_index == self._index:
+            return
+        nxt = self._tracks[next_index] \
+            if 0 <= next_index < len(self._tracks) else None
+        if nxt is None or not os.path.isfile(nxt["path"]):
+            return
+        out_proc = self._proc
+        if out_proc is None:
+            return
+        out_base = self._effective_volume_locked()
+        advanced = self._advance_index_locked()
+        if advanced is None or advanced == self._index:
+            return
+        self._index = advanced
+        self._fade = None
+        in_base = self._effective_volume_locked()
+        cur2 = self._current_locked()
+        if cur2 is None or not os.path.isfile(cur2["path"]):
+            self._terminate_proc(out_proc, False)
+            self._proc = None
+            self._paused = False
+            self._started_at = None
+            self._save_state_locked(force=True)
+            return
+        try:
+            self._spawn_locked(cur2["path"], start_sec=0, volume=0)
+        except Exception:
+            # Incoming track could not start: stop cleanly.
+            self._terminate_proc(out_proc, False)
+            self._proc = None
+            self._paused = False
+            self._started_at = None
+            self._save_state_locked(force=True)
+            return
+        fade = {
+            "out_proc": out_proc,
+            "out_pid": getattr(out_proc, "pid", None),
+            "in_pid": getattr(self._proc, "pid", None) if self._proc else None,
+            "out_base": out_base,
+            "in_base": in_base,
+            "duration": max(0.5, remaining),
+            "elapsed": 0.0,
+            "cancelled": False,
+        }
+        self._fade = fade
+        thread = threading.Thread(target=self._crossfade_ramp,
+                                  args=(fade,), daemon=True)
+        fade["thread"] = thread
+        thread.start()
+        self._save_state_locked(force=True)
+
+    def _crossfade_ramp(self, fade):
+        """Ramp outgoing stream down and incoming stream up (own thread).
+
+        Progress accumulates only while unpaused; the thread exits
+        quietly when the fade is cancelled or superseded.
+        """
+        step = 0.1
+        while True:
+            done = False
+            with self._lock:
+                if self._fade is not fade or fade.get("cancelled"):
+                    return
+                if not self._paused:
+                    fade["elapsed"] += step
+                total = fade["duration"] or step
+                t = min(1.0, fade["elapsed"] / total)
+                out_pct = round(fade["out_base"] * (1.0 - t))
+                in_pct = round(fade["in_base"] * t)
+                done = t >= 1.0 and not self._paused
+            # pactl outside the player lock (subprocess latency)
+            self._set_stream_volume(fade.get("out_pid"), out_pct)
+            self._set_stream_volume(fade.get("in_pid"), in_pct)
+            if done:
+                break
+            time.sleep(step)
+        with self._lock:
+            if self._fade is not fade or fade.get("cancelled"):
+                return
+            self._fade = None
+            self._terminate_proc(fade.get("out_proc"), self._paused)
+            # _apply works again now that the fade is cleared: full
+            # effective volume for the incoming track (honours volume
+            # or duck changes made during the fade).
+            if self._proc is not None and self._proc.poll() is None \
+                    and not self._paused:
+                self._apply_sink_volume_locked()
+            self._save_state_locked(force=True)
 
     def _duck_locked(self):
         """Dip the music volume while an SFX plays (never pauses it).
@@ -1663,11 +1856,15 @@ class MusicPlayer:
                 return
             rc = proc.poll()
             if rc is None:
+                self._maybe_crossfade_locked()
                 # periodic position checkpoint so reboot/power-loss can resume
                 self._save_state_locked(force=False)
                 return
             # process ended; if it was stopped/cleared by an action, _proc would differ
             # (we hold lock, and actions also take lock). So this is a natural end.
+            if self._fade is not None:
+                self._fade["cancelled"] = True
+                self._fade = None
             self._proc = None
             self._paused = False
             # advance per shuffle/repeat; stop at end of list (repeat off)
