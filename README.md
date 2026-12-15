@@ -245,7 +245,8 @@ interrupt queued clicks instead of being swallowed by them during fast
 PIN entry), rapid clicks coalesce, and a burst ducks the music only
 once. WAV samples play via `paplay` (fast startup), other formats via
 `ffplay`. SFX playback is best-effort: missing files are logged once
-per event (`sfx: no sample for …`) and otherwise harmless.
+per event (`sfx: no sample for …`) and otherwise harmless. Samples
+play at half gain by default (`PIANO_SFX_GAIN` overrides, 0..1).
 
 The pad also **auto-locks after 15 seconds** without any key press or
 release (`PIANO_PAD_AUTOLOCK_SECONDS` overrides the window). Auto-lock

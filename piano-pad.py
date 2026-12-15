@@ -510,12 +510,23 @@ def find_sfx(event):
     return None
 
 
+def _sfx_gain():
+    """Playback gain for samples (0..1); PIANO_SFX_GAIN overrides."""
+    try:
+        gain = float(os.environ.get("PIANO_SFX_GAIN", "0.5"))
+    except (TypeError, ValueError):
+        gain = 0.5
+    return max(0.0, min(1.0, gain))
+
+
 def _sfx_command(path):
-    """Playback command for a sample: paplay for WAV (much faster startup
-    than ffplay on the Pi), ffplay for everything else."""
+    """Playback command for a sample at reduced gain: paplay for WAV
+    (much faster startup than ffplay on the Pi), ffplay otherwise."""
+    gain = _sfx_gain()
     if path.lower().endswith(".wav") and shutil.which("paplay"):
-        return ["paplay", path]
-    return ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error", path]
+        return ["paplay", f"--volume={round(65536 * gain)}", path]
+    return ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error",
+            "-volume", str(round(100 * gain)), path]
 
 
 def _play_sfx_file(path, event=None):
