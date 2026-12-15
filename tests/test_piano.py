@@ -170,8 +170,12 @@ class MusicPlayerTests(unittest.TestCase):
         self.assertEqual(music_player._stream_index_for_pid(entries, 222), 10)
         self.assertEqual(music_player._stream_index_for_pid(entries, "111"), 9)
         self.assertIsNone(music_player._stream_index_for_pid(entries[:1], 111))
-        # Unknown pid falls back to the first ffplay stream.
-        self.assertEqual(music_player._stream_index_for_pid(entries, 999), 9)
+        # Entries carry pids but none matches: no fallback to a wrong stream.
+        self.assertIsNone(music_player._stream_index_for_pid(entries, 999))
+        # No pid properties anywhere: fall back to the first ffplay stream.
+        no_pid = [{"index": 5, "properties": {"application.name": "ffplay"}}]
+        self.assertEqual(music_player._stream_index_for_pid(no_pid, 4242), 5)
+        self.assertEqual(music_player._stream_index_for_pid(no_pid, None), 5)
 
     def test_crossfade_starts_near_end_and_stop_cancels_it(self):
         player, _ = make_player(self)

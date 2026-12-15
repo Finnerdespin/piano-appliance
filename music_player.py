@@ -101,11 +101,14 @@ def _stream_index_for_pid(entries, pid):
     """Sink-input index for the stream owned by `pid`, or None.
 
     Matches PipeWire's application.process.id (a string in pactl JSON).
-    Falls back to the first ffplay stream when pid is None/unknown so
-    single-stream volume control keeps working on setups without the
-    property.
+    When entries carry process ids but none matches `pid`, returns None
+    (that stream is gone; touching another stream would be wrong — this
+    matters during crossfades).  Falls back to the first ffplay stream
+    only when no entry carries a process id at all, so single-stream
+    volume control keeps working on setups without the property.
     """
     ffplay_index = None
+    any_pid = False
     for entry in entries or []:
         props = entry.get("properties") or {}
         ident = " ".join(str(props.get(k, "")) for k in
@@ -115,9 +118,13 @@ def _stream_index_for_pid(entries, pid):
             continue
         if ffplay_index is None:
             ffplay_index = entry.get("index")
-        if pid is not None and \
-                str(props.get("application.process.id", "")) == str(pid):
-            return entry.get("index")
+        prop = str(props.get("application.process.id", ""))
+        if prop:
+            any_pid = True
+            if pid is not None and prop == str(pid):
+                return entry.get("index")
+    if pid is not None and any_pid:
+        return None
     return ffplay_index
 
 
