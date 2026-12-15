@@ -59,11 +59,14 @@ def flag_path():
 
 
 def web_pin():
+    env = os.environ.get("PIANO_WEB_PIN", "").strip()
+    if env:
+        return env
     try:
         with open(os.path.join(app_home(), ".config/piano/web-pin"),
-                  encoding="utf-8") as fh:
+                  encoding="utf-8", errors="replace") as fh:
             return fh.read().strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return ""
 
 
@@ -98,7 +101,7 @@ def adapter_off():
     run_cmd(["bluetoothctl", "power", "off"])
 
 
-def api_call(path, body=None):
+def api_call(path, body=None, timeout=5):
     data = json.dumps(body).encode() if body is not None else None
     headers = {}
     if data is not None:
@@ -109,7 +112,7 @@ def api_call(path, body=None):
     req = urllib.request.Request(PIANO_URL + path, data=data, headers=headers,
                                  method="POST" if data else "GET")
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read() or b"{}")
     except urllib.error.HTTPError as exc:
         try:
@@ -119,7 +122,7 @@ def api_call(path, body=None):
         return {"error": payload.get("error", f"HTTP {exc.code}"),
                 "status": exc.code}
     except (urllib.error.URLError, OSError, ValueError) as exc:
-        return {"error": str(exc)}
+        return {"error": str(exc), "status": 0}
 
 
 def handle_request(req):
@@ -147,10 +150,10 @@ def handle_request(req):
         for key in ("id", "value"):
             if key in req:
                 body[key] = req[key]
-        return api_call("/api/music", body)
+        return api_call("/api/music", body, timeout=30)
     if cmd == "config":
         body = {k: v for k, v in req.items() if k != "cmd"}
-        return api_call("/api/config", body)
+        return api_call("/api/config", body, timeout=95)
     if cmd == "instrument":
         body = {}
         for key in ("preset", "program"):
@@ -158,9 +161,43 @@ def handle_request(req):
                 body[key] = req[key]
         return api_call("/api/instrument", body)
     if cmd == "service":
-        return api_call("/api/service", {"action": req.get("action", "")})
+        return api_call("/api/service", {"action": req.get("action", "")},
+                        timeout=95)
+    if cmd == "soundfonts":
+        return api_call("/api/soundfonts", timeout=10)
+    if cmd == "midi":
+        return api_call("/api/midi", {k: v for k, v in req.items() if k != "cmd"})
+    if cmd in ("pad_keymap", "pad_code", "web_pin", "pad_lights_set"):
+        path = {"pad_keymap": "/api/pad/keymap", "pad_code": "/api/pad/code",
+                "web_pin": "/api/web-pin",
+                "pad_lights_set": "/api/pad/lights"}[cmd]
+        timeout = 65 if cmd in ("pad_keymap", "pad_code") else 30
+        return api_call(path, {k: v for k, v in req.items() if k != "cmd"},
+                        timeout=timeout)
+    if cmd == "pad_lights":
+        return api_call("/api/pad/lights")
+    if cmd == "volume_mode":
+        if "volume_mode" in req:
+            reply = api_call("/api/config",
+                             {"volume_mode": req["volume_mode"]}, timeout=95)
+            if isinstance(reply, dict):
+                cfg = reply.get("config") or {}
+                if cfg.get("volume_mode"):
+                    reply["volume_mode"] = cfg["volume_mode"]
+            return reply
+        return api_call("/api/volume-mode",
+                        {"action": req.get("action", "switch")})
+    if cmd == "wifi":
+        return api_call("/api/wifi", {}, timeout=10)
+    if cmd == "update":
+        return api_call("/api/update", {}, timeout=10)
+    if cmd == "library_health":
+        if req.get("action") == "start":
+            return api_call("/api/library-health", {}, timeout=10)
+        return api_call("/api/library-health", timeout=10)
     if cmd == "power":
-        return api_call("/api/power", {"action": req.get("action", "toggle")})
+        return api_call("/api/power", {"action": req.get("action", "toggle")},
+                        timeout=65)
     return {"error": f"unknown cmd: {cmd!r}"}
 
 
@@ -174,6 +211,12 @@ def handle_client(conn):
             if not chunk:
                 break
             buf += chunk
+            if len(buf) > MAX_LINE and b"\n" not in buf:
+                try:
+                    conn.sendall(b'{"error": "request too large"}\n')
+                except OSError:
+                    pass
+                break
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
                 line = line.strip()
@@ -186,6 +229,9 @@ def handle_client(conn):
                         reply = handle_request(json.loads(line))
                     except ValueError:
                         reply = {"error": "bad JSON"}
+                    except Exception as exc:  # noqa: BLE001 - keep client alive
+                        log(f"request handling failed: {exc!r}")
+                        reply = {"error": "internal error"}
                 try:
                     conn.sendall((json.dumps(reply) + "\n").encode())
                 except OSError:

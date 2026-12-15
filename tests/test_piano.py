@@ -1873,7 +1873,7 @@ class BtBridgeTests(unittest.TestCase):
     def test_instrument_cmd_forwards_only_present_keys(self):
         calls = []
         old = self.bt.api_call
-        self.bt.api_call = lambda path, body=None: calls.append((path, body)) or {"ok": True}
+        self.bt.api_call = lambda path, body=None, **kw: calls.append((path, body)) or {"ok": True}
         self.addCleanup(setattr, self.bt, "api_call", old)
         self.bt.handle_request({"cmd": "instrument", "preset": "Flute"})
         self.bt.handle_request({"cmd": "instrument", "program": 9})
@@ -1883,7 +1883,7 @@ class BtBridgeTests(unittest.TestCase):
     def test_music_queue_actions_flow_via_generic_music_cmd(self):
         calls = []
         old = self.bt.api_call
-        self.bt.api_call = lambda path, body=None: calls.append((path, body)) or {"ok": True}
+        self.bt.api_call = lambda path, body=None, **kw: calls.append((path, body)) or {"ok": True}
         self.addCleanup(setattr, self.bt, "api_call", old)
         self.bt.handle_request({"cmd": "music", "action": "queue_add", "value": 3})
         self.bt.handle_request({"cmd": "music", "action": "queue_insert", "value": 4})
@@ -1900,6 +1900,136 @@ class BtBridgeTests(unittest.TestCase):
                                    "value": {"from": 0, "to": 1}}),
                                  ("/api/music",
                                   {"action": "queue_save", "value": "mix"})])
+
+
+    def test_new_cmds_forward_paths_bodies_timeouts(self):
+        calls = []
+        old = self.bt.api_call
+
+        def fake(path, body=None, timeout=5):
+            calls.append((path, body, timeout))
+            return {"ok": True, "config": {"volume_mode": "piano"}}
+
+        self.bt.api_call = fake
+        self.addCleanup(setattr, self.bt, "api_call", old)
+        self.bt.handle_request({"cmd": "soundfonts"})
+        self.bt.handle_request({"cmd": "midi", "type": "note_on", "note": 60})
+        self.bt.handle_request({"cmd": "pad_keymap", "keymap": {"KEY_S": "mute"}})
+        self.bt.handle_request({"cmd": "pad_code", "code": "1234"})
+        self.bt.handle_request({"cmd": "web_pin", "pin": "4321"})
+        self.bt.handle_request({"cmd": "pad_lights"})
+        self.bt.handle_request({"cmd": "pad_lights_set", "all": [1, 2, 3]})
+        self.bt.handle_request({"cmd": "wifi", "action": "off"})
+        self.bt.handle_request({"cmd": "update", "anything": 1})
+        self.bt.handle_request({"cmd": "library_health", "action": "start"})
+        self.bt.handle_request({"cmd": "library_health"})
+        self.assertEqual(calls, [
+            ("/api/soundfonts", None, 10),
+            ("/api/midi", {"type": "note_on", "note": 60}, 5),
+            ("/api/pad/keymap", {"keymap": {"KEY_S": "mute"}}, 65),
+            ("/api/pad/code", {"code": "1234"}, 65),
+            ("/api/web-pin", {"pin": "4321"}, 30),
+            ("/api/pad/lights", None, 5),
+            ("/api/pad/lights", {"all": [1, 2, 3]}, 30),
+            ("/api/wifi", {}, 10),
+            ("/api/update", {}, 10),
+            ("/api/library-health", {}, 10),
+            ("/api/library-health", None, 10),
+        ])
+
+    def test_volume_mode_set_normalizes_reply_and_cycle(self):
+        calls = []
+        old = self.bt.api_call
+
+        def fake(path, body=None, timeout=5):
+            calls.append((path, body))
+            return {"ok": True, "config": {"volume_mode": "piano"}}
+
+        self.bt.api_call = fake
+        self.addCleanup(setattr, self.bt, "api_call", old)
+        reply = self.bt.handle_request({"cmd": "volume_mode",
+                                        "volume_mode": "piano"})
+        self.assertEqual(reply["volume_mode"], "piano")
+        self.bt.handle_request({"cmd": "volume_mode", "action": "switch"})
+        self.assertEqual(calls, [("/api/config", {"volume_mode": "piano"}),
+                                 ("/api/volume-mode", {"action": "switch"})])
+
+    def test_web_pin_env_precedence(self):
+        old_env = os.environ.get("PIANO_WEB_PIN")
+        os.environ["PIANO_WEB_PIN"] = "9999"
+        try:
+            self.assertEqual(self.bt.web_pin(), "9999")
+        finally:
+            if old_env is None:
+                os.environ.pop("PIANO_WEB_PIN", None)
+            else:
+                os.environ["PIANO_WEB_PIN"] = old_env
+
+
+class LocalIpTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.web = load_web_module()
+
+    def _fake_socket(self, ip_by_target):
+        web = self.web
+
+        class FakeSock:
+            def __init__(self, *a, **k):
+                self._ip = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def connect(self, addr):
+                if addr[0] not in ip_by_target:
+                    raise OSError("no route")
+                self._ip = ip_by_target[addr[0]]
+
+            def getsockname(self):
+                return (self._ip, 80)
+
+        return FakeSock
+
+    def test_local_ip_prefers_first_target_and_caches(self):
+        web = self.web
+        old_sock, old_cache = web.socket.socket, dict(web._LOCAL_IP_CACHE)
+        web.socket.socket = self._fake_socket({"192.168.1.1": "192.168.1.50"})
+        web._LOCAL_IP_CACHE.update(value=None, expires=0.0)
+        try:
+            self.assertEqual(web._local_ip(), "192.168.1.50")
+            # second call served from cache even if socket would fail now
+            web.socket.socket = self._fake_socket({})
+            self.assertEqual(web._local_ip(), "192.168.1.50")
+        finally:
+            web.socket.socket = old_sock
+            web._LOCAL_IP_CACHE.update(old_cache)
+
+    def test_local_ip_rejects_loopback_and_falls_back(self):
+        web = self.web
+        old_sock, old_cache = web.socket.socket, dict(web._LOCAL_IP_CACHE)
+        web.socket.socket = self._fake_socket(
+            {"192.168.1.1": "127.0.1.1", "8.8.8.8": "10.0.0.5"})
+        web._LOCAL_IP_CACHE.update(value=None, expires=0.0)
+        try:
+            self.assertEqual(web._local_ip(), "10.0.0.5")
+        finally:
+            web.socket.socket = old_sock
+            web._LOCAL_IP_CACHE.update(old_cache)
+
+    def test_local_ip_none_when_no_route(self):
+        web = self.web
+        old_sock, old_cache = web.socket.socket, dict(web._LOCAL_IP_CACHE)
+        web.socket.socket = self._fake_socket({})
+        web._LOCAL_IP_CACHE.update(value=None, expires=0.0)
+        try:
+            self.assertIsNone(web._local_ip())
+        finally:
+            web.socket.socket = old_sock
+            web._LOCAL_IP_CACHE.update(old_cache)
 
 
 if __name__ == "__main__":

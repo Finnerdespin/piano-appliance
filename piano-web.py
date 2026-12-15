@@ -13,6 +13,7 @@ import mimetypes
 import os
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -347,6 +348,33 @@ def api_app_download(handler):
         pass
 
 
+_LOCAL_IP_CACHE = {"value": None, "expires": 0.0}
+
+
+def _local_ip():
+    """Primary LAN IPv4 of this host (for the phone app's HTTP uploads).
+
+    Cached for 15s (status() is polled frequently); returns None when no
+    non-loopback address can be determined.
+    """
+    now = time.monotonic()
+    if now < _LOCAL_IP_CACHE["expires"]:
+        return _LOCAL_IP_CACHE["value"]
+    result = None
+    for target in ("192.168.1.1", "8.8.8.8"):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect((target, 80))
+                ip = sock.getsockname()[0]
+        except OSError:
+            continue
+        if ip and not ip.startswith("127.") and ip != "0.0.0.0":
+            result = ip
+            break
+    _LOCAL_IP_CACHE.update(value=result, expires=now + 15.0)
+    return result
+
+
 def status():
     cfg = load_config()
     rc, out, _ = userctl("is-active", SERVICE)
@@ -386,6 +414,7 @@ def status():
         "wifi_hotspot": _wifi_hotspot_active(),
         "bluetooth": _bluetooth_enabled(),
         "app_apk_size": _app_apk_size(),
+        "local_ip": _local_ip(),
         "log": log,
     }
 

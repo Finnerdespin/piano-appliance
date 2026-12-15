@@ -7,6 +7,7 @@ StartLimitIntervalSec=0
 Type=simple
 Environment=PIANO_URL=http://127.0.0.1
 Environment=PIANO_PAD_GRAB=0
+Environment=PIANO_SFX_GAIN=0.5
 ExecStart=/home/finn/.local/bin/piano-pad.py
 Restart=always
 RestartSec=3
