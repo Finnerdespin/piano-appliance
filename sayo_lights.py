@@ -210,9 +210,9 @@ def load_saved():
             index = int(key)
             if 0 <= index < LED_COUNT:
                 out[index] = clamp_rgb(rgb)
-        return out
+        return out or default_unlocked_colors()
     except (OSError, ValueError, TypeError, AttributeError):
-        return {}
+        return default_unlocked_colors()
 
 
 def save(colors):
@@ -245,6 +245,33 @@ LOCKED_RGB = [72, 0, 0]
 
 # Black shown on every key while the appliance is powered off.
 OFF_RGB = [0, 0, 0]
+
+# Default unlocked colour scheme (used until custom colours are saved,
+# and restored by a factory reset).  Rows are pad rows top-to-bottom,
+# positions 1-24 left-to-right; LED index = position - 1.
+COLOR_WHITE = [255, 255, 255]
+COLOR_YELLOW = [255, 255, 0]
+COLOR_GREEN = [0, 255, 0]
+COLOR_TERRACOTTA = [201, 111, 74]      # #C96F4A
+
+_UNLOCKED_SCHEME_ROWS = [
+    [COLOR_WHITE, COLOR_WHITE, COLOR_WHITE, COLOR_YELLOW],
+    [COLOR_GREEN, COLOR_GREEN, COLOR_GREEN, COLOR_GREEN],
+    [COLOR_WHITE, COLOR_WHITE, COLOR_WHITE, COLOR_TERRACOTTA],
+    [COLOR_WHITE, COLOR_WHITE, COLOR_WHITE, COLOR_TERRACOTTA],
+    [COLOR_WHITE, COLOR_WHITE, COLOR_WHITE, COLOR_TERRACOTTA],
+    [COLOR_WHITE, COLOR_TERRACOTTA, COLOR_TERRACOTTA, COLOR_TERRACOTTA],
+]
+
+UNLOCKED_DEFAULT_COLORS = {
+    row * 4 + col: list(_UNLOCKED_SCHEME_ROWS[row][col])
+    for row in range(6) for col in range(4)
+}
+
+
+def default_unlocked_colors():
+    """Fresh copy of the default unlocked colour map {led: [r, g, b]}."""
+    return {i: list(rgb) for i, rgb in UNLOCKED_DEFAULT_COLORS.items()}
 
 
 def all_off_colors():

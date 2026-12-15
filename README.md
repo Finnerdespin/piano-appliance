@@ -455,7 +455,7 @@ fire by accident:
    **flashing red** and the daemon logs `RESET armed`.
 2. Type the pad code again within 15 seconds. The reset executes: piano
    config, key map, pad PIN (default `2327`), panel PIN (cleared) and saved
-   lights (all white) return to defaults, then the piano and pad services
+   lights (default colour scheme) return to defaults, then the piano and pad services
    restart.
 
 Letting the window lapse, or pressing `'` again, cancels it and restores

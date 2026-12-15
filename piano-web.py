@@ -754,11 +754,11 @@ def api_reset_defaults():
             os.remove(path)
         except FileNotFoundError:
             pass
-    sayo_lights.save({i: [255, 255, 255] for i in range(sayo_lights.LED_COUNT)})
+    sayo_lights.save(sayo_lights.default_unlocked_colors())
     _schedule_restarts()
     return {"ok": True,
             "reset": ["piano config", "key map", "pad PIN 2327",
-                      "panel PIN cleared", "lights all white"],
+                      "panel PIN cleared", "lights default colours"],
             "web_pin_env": bool(os.environ.get(WEB_PIN_ENV, "").strip())}
 
 

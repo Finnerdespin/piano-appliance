@@ -787,6 +787,18 @@ class SayoLightsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sayo_lights.clamp_rgb([1, 2])
 
+    def test_default_unlocked_scheme(self):
+        scheme = sayo_lights.default_unlocked_colors()
+        self.assertEqual(len(scheme), 24)
+        w, y, g, t = (sayo_lights.COLOR_WHITE, sayo_lights.COLOR_YELLOW,
+                      sayo_lights.COLOR_GREEN, sayo_lights.COLOR_TERRACOTTA)
+        rows = [[scheme[r * 4 + c] for c in range(4)] for r in range(6)]
+        self.assertEqual(rows, [[w, w, w, y], [g, g, g, g], [w, w, w, t],
+                                [w, w, w, t], [w, w, w, t], [w, t, t, t]])
+        # mutating a copy must not disturb the module-level scheme
+        scheme[0][0] = 1
+        self.assertEqual(sayo_lights.UNLOCKED_DEFAULT_COLORS[0], w)
+
     def test_locked_colour_constant(self):
         r, g, b = sayo_lights.LOCKED_RGB
         self.assertGreater(r, 0)
@@ -1103,7 +1115,7 @@ class VolumeModeTests(unittest.TestCase):
         self.assertFalse(os.path.exists(web.PAD_CODE_PATH))
         self.assertFalse(os.path.exists(web.WEB_PIN_PATH))
         lights = web.sayo_lights.load_saved()
-        self.assertEqual(lights.get(23), [255, 255, 255])
+        self.assertEqual(lights.get(23), sayo_lights.COLOR_TERRACOTTA)
 
 
 class ResetGateTests(unittest.TestCase):
