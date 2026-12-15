@@ -2667,7 +2667,7 @@ public class MainActivity extends Activity {
         setCrossfadeUi(secs);
         bg.execute(() -> {
             JSONObject reply = sendRequest(req("cmd", "config",
-                    "crossfade_seconds", secs));
+                    "crossfade_seconds", String.valueOf(secs)));
             if (reply != null && reply.has("error")) {
                 ui.post(() -> toast(reply.optString("error")));
             }
